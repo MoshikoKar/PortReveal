@@ -1345,6 +1345,9 @@ class WebPage(Base):
     # Captured before captures were pinned to the device IP: the connection went to whatever the
     # host name resolved to, so the page may belong to another server. Kept, flagged, re-captured.
     captured_by_name: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # The name sent as Host header / TLS SNI (the connection is always ``ip``); for rows rewritten
+    # from a name-based capture, the name they were taken under. A label only, never a target.
+    virtual_host: Mapped[str | None] = mapped_column(String(255))
     phash: Mapped[str | None] = mapped_column(String(32))  # perceptual hash of screenshot
     ocr_text: Mapped[str | None] = mapped_column(Text)  # optional OCR of screenshot
     captured_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)

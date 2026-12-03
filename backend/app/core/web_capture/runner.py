@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -34,10 +35,11 @@ from ...models import (
     WebPage,
     new_uuid,
 )
-from ...netutils import AddressSet, TargetError
+from ...netutils import AddressSet, TargetError, ip_sort_key
 from ...scanner import scanner_status
 from ...settings_store import WebCaptureSettings, get_section
 from ..image_intel import average_hash, ocr_text
+from ..scope import OUT_OF_SCOPE, Scope, load_scope, parse_ip_targets
 from ..web_storage import delete_capture_files, write_screenshot
 from .classify import (
     BLANK_PAGE_REASON,
@@ -84,7 +86,7 @@ def exclusion_set(db: Session) -> AddressSet:
     out = AddressSet()
     for ex in db.scalars(select(Exclusion).where(Exclusion.enabled.is_(True))).all():
         try:
-            out = out.union(AddressSet.from_specs(ex.value, allow_hostname=True))
+            out = out.union(AddressSet.from_specs(ex.value))  # IPs/ranges only: never resolved
         except TargetError:
             log.error("Invalid exclusion ignored during web capture: %s", ex.value[:80])
     return out
@@ -112,11 +114,54 @@ ProbeOutcome = tuple[EndpointProbe | None, str | None, bool]
 
 def _usable_probe(probe: EndpointProbe) -> bool:
     """At least one page of this device that shows an application (not an error/default page)."""
-    return any(
-        pr.http_status is not None and not pr.external_redirect
-        and not unusable_page_reason(pr.http_status, pr.title, pr.html, pr.body_text, pr.auth_scheme)
-        for pr in probe.pages
-    )
+    return _app_strength(probe) > 0
+
+
+_TAG_RE = re.compile(r"<script\b.*?</script>|<style\b.*?</style>|<[^>]+>", re.I | re.S)
+
+
+def _has_content(pr) -> bool:
+    """A title, or any visible text, on the page (an empty shell / blank default page has neither)."""
+    return bool((pr.title or "").strip() or (pr.body_text or "").strip()
+                or _TAG_RE.sub(" ", pr.html or "").strip())
+
+
+def _app_strength(probe: EndpointProbe) -> int:
+    """2: a usable page with a title or text; 1: usable but empty; 0: only error/default pages."""
+    best = 0
+    for pr in probe.pages:
+        if pr.http_status is None or pr.external_redirect or unusable_page_reason(
+                pr.http_status, pr.title, pr.html, pr.body_text, pr.auth_scheme):
+            continue
+        best = max(best, 2 if _has_content(pr) else 1)
+    return best
+
+
+def _app_title(probe: EndpointProbe) -> str:
+    return next(((pr.title or "").strip().lower() for pr in probe.pages if (pr.title or "").strip()), "")
+
+
+def _pick_probe(by_ip: EndpointProbe | None, by_name: list[EndpointProbe]) -> EndpointProbe | None:
+    """The attempt that shows the real application. Every attempt connected to the device IP.
+
+    The bare IP wins when it shows an application with content and no name shows a different one.
+    A blank / default / empty IP answer, or a virtual host (name sent as Host/SNI) that serves a
+    different application than the bare IP, makes the name's result win.
+    """
+    attempts = [p for p in (by_ip, *by_name) if p is not None]
+    if not attempts:
+        return None
+    strong_name = next((p for p in by_name if _app_strength(p) == 2), None)
+    if by_ip is not None and _app_strength(by_ip) == 2:
+        if strong_name is None or _app_title(strong_name) == _app_title(by_ip):
+            return by_ip
+        return strong_name
+    if strong_name is not None:
+        return strong_name
+    best = max(attempts, key=_app_strength)  # first (the IP) wins ties
+    if _app_strength(best):
+        return best
+    return next((p for p in attempts if any(pr.http_status for pr in p.pages)), attempts[-1])
 
 
 def _probe_http_endpoint(ep: dict, cfg: WebCaptureSettings, *, mock: bool, app_paths: list[str],
@@ -124,9 +169,10 @@ def _probe_http_endpoint(ep: dict, cfg: WebCaptureSettings, *, mock: bool, app_p
                          resolve: Resolver = system_resolve) -> ProbeOutcome:
     """Probe one HTTP(S) endpoint at the device IP. Runs on a worker thread: no DB access.
 
-    The connection always goes to ``ep["ip"]``. The plain IP is tried first; when it shows no
-    usable page, the device's own names are tried as Host/SNI only (virtual-host devices) - the
-    connection stays on the IP whatever those names resolve to.
+    The connection always goes to ``ep["ip"]``. The plain IP is tried first, then each of the
+    device's own names as Host/SNI only (virtual-host devices) until one shows an application;
+    :func:`_pick_probe` keeps the real application. The connection stays on the IP whatever
+    those names resolve to.
     """
     if time.monotonic() > deadline:
         return None, None, True
@@ -140,8 +186,8 @@ def _probe_http_endpoint(ep: dict, cfg: WebCaptureSettings, *, mock: bool, app_p
         except Exception as exc:
             return None, str(exc) or exc.__class__.__name__, False
     pin = DevicePin(ep["ip"], tuple(ep["names"]), resolve)
-    answered = None  # first probe that got any HTTP answer, kept when no attempt is usable
-    probe = None
+    by_ip: EndpointProbe | None = None
+    by_name: list[EndpointProbe] = []
     last_err = None
     for vhost in (None, *pin.names):
         if stop():
@@ -166,13 +212,14 @@ def _probe_http_endpoint(ep: dict, cfg: WebCaptureSettings, *, mock: bool, app_p
         except Exception as exc:
             last_err = str(exc) or exc.__class__.__name__  # httpx timeouts often have no message
             log.debug("probe %s:%s (Host %s) failed: %s", ep["ip"], ep["port"], vhost or ep["ip"], exc)
-            probe = None
             continue
-        if _usable_probe(probe):
-            return probe, last_err, False
-        if answered is None and any(p.http_status for p in probe.pages):
-            answered = probe
-    return answered or probe, last_err, False
+        if vhost is None:
+            by_ip = probe
+        else:
+            by_name.append(probe)
+            if _app_strength(probe) == 2:
+                break  # a virtual host with a real application: enough to compare with the IP
+    return _pick_probe(by_ip, by_name), last_err, False
 
 
 class _ProbePrefetcher:
@@ -241,7 +288,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
     try:
         ctx.check()
         try:
-            targets = AddressSet.from_specs(targets_text, allow_hostname=True)
+            targets = parse_ip_targets(targets_text)  # never a host name: no DNS picks a target
         except TargetError as exc:
             _update(capture_id, status=WEB_CAPTURE_FAILED, finished_at=utcnow(), stage=None,
                     error=str(exc), notes="Invalid targets.")
@@ -250,12 +297,13 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
         with session_scope() as db:
             excl = exclusion_set(db)
             cfg = get_section(db, WebCaptureSettings)
+            scope = load_scope(db)
 
         remaining = targets.subtract(excl)
         for ip in sorted(_ips(targets) - _ips(remaining)):
             notes.append(f"{ip}: skipped (exclusion list).")
 
-        ips = _ips(remaining)
+        ips = _in_scope_ips(_ips(remaining), scope, notes)
         if len(ips) > cfg.max_addresses:
             _update(capture_id, status=WEB_CAPTURE_FAILED, finished_at=utcnow(), stage=None,
                     error=f"Too many addresses ({len(ips)}); maximum is {cfg.max_addresses}")
@@ -270,7 +318,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                                                       deferred=deferred)
             notes.extend(inv_notes)
             job_row = db.get(WebCapture, capture_id)
-            scope = (getattr(job_row, "scope", None) or "all").lower()
+            scope_kind = (getattr(job_row, "scope", None) or "all").lower()
             # Snapshot endpoint data while session open
             endpoint_data = [
                 {
@@ -282,12 +330,16 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                     "product": e.product,
                     "scheme": e.scheme,
                     "names": list(e.names),  # labels only (Host/SNI); never a connection target
+                    "network_id": e.network_id,
                 }
                 for e in endpoints
             ]
-            if scope == "remote":
+            # The device's own network decides: an IP inside another site's overlapping range is
+            # not in this device's scope.
+            endpoint_data = _endpoints_in_scope(endpoint_data, scope, notes)
+            if scope_kind == "remote":
                 endpoint_data = [e for e in endpoint_data if e["scheme"] in ("rdp", "vnc")]
-            elif scope == "web":
+            elif scope_kind == "web":
                 endpoint_data = [e for e in endpoint_data if e["scheme"] not in ("rdp", "vnc")]
             capture_uuid = job_row.uuid
             mock = job_row.mock_mode
@@ -300,7 +352,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
             empty_msg = {
                 "remote": "No open RDP or VNC endpoints found in current inventory for these targets.",
                 "web": "No known HTTP(S) or RTSP endpoints found in current inventory.",
-            }.get(scope, "No known web or RTSP endpoints found in current inventory.")
+            }.get(scope_kind, "No known web or RTSP endpoints found in current inventory.")
             _update(
                 capture_id,
                 status=status,
@@ -339,6 +391,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
             cancelled=lambda: ctx.cancelled,
         )
         started_ips: set[str] = set()
+        blocked_noted: set[tuple[str, int]] = set()
         elsewhere_by_ip: dict[str, dict[str, list[str]] | None] = {}
         for idx, ep in enumerate(endpoint_data):
             new_host = ep["ip"] not in started_ips
@@ -476,6 +529,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                         port=ep["port"],
                         scheme=probe.scheme,
                         host_used=pr.vhost or probe.host_used,
+                        virtual_host=pr.vhost,  # the name sent as Host/SNI (the connection was the IP)
                         kind=pr.kind,
                         url=pr.url,
                         final_url=pr.final_url,
@@ -538,18 +592,17 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                                  auth_scheme) = cached
                                 _mark_auth(page, auth_scheme)
                         continue
-                    result = take_screenshot(
-                        target_url,
-                        pin=pin,
-                        vhost=vhost,
-                        timeout_ms=int(cfg.browser_timeout_seconds * 1000),
-                        settle_ms=int(cfg.page_settle_seconds * 1000),
-                        cancel_check=lambda: ctx.cancelled,
-                    )
+                    result, vhost = _screenshot_by_ip(target_url, pin, vhost, cfg, ctx)
+                    if result.blocked and (ep["ip"], ep["port"]) not in blocked_noted:
+                        blocked_noted.add((ep["ip"], ep["port"]))
+                        notes.append(f"{ep['ip']}:{ep['port']}: blocked requests to other servers ({OUT_OF_SCOPE}): "
+                                     + ", ".join(result.blocked[:5]) + (" ..." if len(result.blocked) > 5 else ""))
                     with session_scope() as db:
                         page = db.get(WebPage, page_id_info.id)
                         if page is None:
                             continue
+                        if vhost and vhost != page.host_used:
+                            page.host_used = page.virtual_host = vhost  # the app is on this virtual host
                         if result.left_device:
                             # Sent on to another server: recorded as information, never captured here
                             page.redirect_target = result.left_device
@@ -650,6 +703,34 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
 
 def _ips(aset: AddressSet) -> set[str]:
     return set(aset.addresses())
+
+
+# Out-of-scope addresses named one by one in the job notes; the rest are counted.
+_SCOPE_NOTE_LIMIT = 20
+
+
+def _in_scope_ips(ips: set[str], scope: Scope, notes: list[str]) -> set[str]:
+    """Only addresses inside the configured network ranges; the others are noted, never contacted."""
+    out = {ip for ip in ips if scope.allows(ip)}
+    skipped = sorted(ips - out, key=ip_sort_key)
+    for ip in skipped[:_SCOPE_NOTE_LIMIT]:
+        notes.append(f"{ip}: skipped, {scope.reason(ip)}; never contacted.")
+    if len(skipped) > _SCOPE_NOTE_LIMIT:
+        notes.append(f"{len(skipped) - _SCOPE_NOTE_LIMIT} more address(es) skipped, {OUT_OF_SCOPE}.")
+    return out
+
+
+def _endpoints_in_scope(endpoint_data: list[dict], scope: Scope, notes: list[str]) -> list[dict]:
+    """Endpoints whose IP lies inside the ranges of the device's own network."""
+    kept, noted = [], set()
+    for e in endpoint_data:
+        why = scope.reason(e["ip"], e.get("network_id"))
+        if why is None:
+            kept.append(e)
+        elif e["ip"] not in noted:
+            noted.add(e["ip"])
+            notes.append(f"{e['ip']}: skipped, {why}; never contacted.")
+    return kept
 
 
 def _capture_rtsp_endpoint(
@@ -863,6 +944,34 @@ def _capture_remote_desktop(
         ))
         pages_done += 1
     return pages_done, screenshots_done, shot_budget, had_failures
+
+
+def _screenshot_by_ip(url: str, pin: DevicePin, vhost: str | None, cfg: WebCaptureSettings,
+                      ctx: CaptureContext):
+    """Screenshot at the device IP; returns (result, virtual host used).
+
+    A uniformly blank screenshot of the bare IP is often the empty default site of a server that
+    routes by name: the device's own names are then tried as Host/SNI (still at the device IP),
+    and the first real (non-blank) page wins.
+    """
+    def shot(name: str | None):
+        return take_screenshot(
+            url,
+            pin=pin,
+            vhost=name,
+            timeout_ms=int(cfg.browser_timeout_seconds * 1000),
+            settle_ms=int(cfg.page_settle_seconds * 1000),
+            cancel_check=lambda: ctx.cancelled,
+        )
+
+    result = shot(vhost)
+    if vhost is None and result.status == "skipped" and result.error == BLANK_PAGE_REASON:
+        for name in pin.names:
+            ctx.check()
+            retry = shot(name)
+            if retry.status == "captured":
+                return retry, name
+    return result, vhost
 
 
 def _mark_landing(page: WebPage, final_url: str | None, title: str | None) -> None:

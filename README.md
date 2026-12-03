@@ -134,10 +134,13 @@ remaining hosts (numeric IP order) instead of dropping the same tail every run;
 auto-queue after standard/full scans merges into a waiting job or splits by
 `max_addresses`. HTTP(S)/RTSP capture always connects to the **device IP**;
 inventory host names are Host header / TLS SNI only (tried when the bare IP
-shows no usable page). Redirects are followed only while they stay on that
-device. Pages captured through a host name before this pin are kept, flagged,
-and re-queued by IP. On **Web**, services without a screenshot are listed
-separately (collapsed by default).
+shows no usable page) and live links / stored URLs stay IP-based (`virtual_host`
+holds the label). Redirects and screenshot fetches are followed only while they
+stay on that device. Addresses outside configured network ranges are skipped
+("out of scope") and never contacted; scan and capture target specs accept IPs,
+ranges and CIDRs only (host names are refused, never resolved). Pages captured
+through a host name before this pin are kept, flagged, and re-queued by IP. On
+**Web**, services without a screenshot are listed separately (collapsed by default).
 Auto-queue is under **Settings → Web capture**. Manual jobs from Device details,
 Devices multi-select, or **Scans → Web captures**. On **Remote**, admins can
 **Recapture remotes** (RDP/VNC inventory only) and filter **With screenshot** vs
@@ -670,7 +673,7 @@ Discovery uses ICMP/TCP (rate-capped ARP on local segments). No network-scan or
 enrichment stage sends UDP (Domain scans send rate-limited DNS queries to the configured
 resolvers only). Service detection runs `--version-light` and never
 probes telephony signaling ports (H.323 1720, SCCP 2000/2443, CTI 2748, SIP
-5060/5061), which can crash Cisco CUCM and similar call managers. Device identity prefers unique MAC, then IP/hostname rules;
+5060/5061), which can crash Cisco CUCM and similar call managers. Device identity prefers unique MAC, then IP, then same-network hostname rules (names never match across networks);
 NetBIOS MACs are collected before matching when enabled; cross-network IP matches are refused without MAC continuity;
 router ARP (SNMP) entries older than ten minutes are skipped when the agent exposes LastUpdated. Existing duplicate
 device rows from before these rules are not auto-merged. History and compressed daily snapshots are retained

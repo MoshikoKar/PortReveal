@@ -370,11 +370,12 @@ def test_pipeline_baseline_classifies_and_reports_only_critical(db, monkeypatch)
     assert job.axfr["authorized"]["192.0.2.53"]["status"] == "ok"
     assert job.axfr["public"]["ns1.example.com (198.51.100.1)"]["status"] == "refused"
 
-    # New addresses -> one port scan in the normal queue, exclusions and unmanaged private ranges respected
+    # New addresses -> one port scan in the normal queue, only inside the configured network ranges
     scan = db.get(Scan, job.port_scan_id)
     assert scan is not None and scan.status == SCAN_QUEUED and scan.network_id is None
     targets = AddressSet.from_specs(scan.targets)
-    assert "192.0.2.10" in targets and "198.51.100.10" in targets
+    assert "192.0.2.10" in targets
+    assert "198.51.100.10" not in targets  # public address: out of scope, whatever the name resolves to
     assert "192.0.2.40" not in targets  # excluded
     assert "10.1.2.3" not in targets  # private, outside every configured network
 
@@ -413,7 +414,7 @@ def test_pipeline_diff_events_and_severity(db, monkeypatch):
     assert job.status == SCAN_COMPLETED
     assert job.stats["new"] == 2 and job.stats["gone"] == 0 and job.stats["zone_transfer_open"] == 1
     targets = AddressSet.from_specs(db.get(Scan, job.port_scan_id).targets)
-    assert "198.51.100.11" in targets and "192.0.2.50" in targets and "192.0.2.10" not in targets
+    assert "198.51.100.11" not in targets and "192.0.2.50" in targets and "192.0.2.10" not in targets
 
     # Second consecutive complete miss: now it is gone, with one event.
     third = run_scan_now(d.id, dns)
@@ -630,7 +631,7 @@ def test_manual_lookup_in_domain_only_add_and_port_scan(client, monkeypatch):
     assert [s["name"] for s in listed["items"]] == ["test.example.com"]
 
     r = client.post("/api/domains/lookup/port-scan", json={"hostname": "test.example.com"}, headers=csrf(client))
-    assert r.status_code == 200 and r.json()["targets"] == ["192.0.2.10", "198.51.100.10"]
+    assert r.status_code == 200 and r.json()["targets"] == ["192.0.2.10"]  # the public address is out of scope
     assert client.post("/api/domains/lookup/port-scan", json={"hostname": "excl.example.com"},
                        headers=csrf(client)).status_code == 409  # only address is excluded
 

@@ -13,7 +13,9 @@ from sqlalchemy.orm import Session, selectinload
 from ..auth.deps import client_ip, current_user, require_admin
 from ..core.audit import audit
 from ..core.mockdata import archived_hidden_device_ids, device_visible
+from ..core.scope import load_scope, parse_ip_targets
 from ..core.web_capture import delete_web_capture, run_web_capture, web_capture_manager
+from ..core.web_capture.auto import NAME_RECAPTURE_BY
 from ..core.web_capture.classify import BLANK_PAGE_REASON, unusable_page_reason
 from ..core.web_capture.rtsp import (
     MJPEG_BOUNDARY,
@@ -25,7 +27,7 @@ from ..core.web_capture.rtsp import (
     release_live_slot,
 )
 from ..core.web_capture.runner import CaptureContext
-from ..core.web_capture.target import replace_host
+from ..core.web_capture.target import build_url, host_of, replace_host
 from ..core.web_storage import resolve_screenshot, resolve_thumbnail
 from ..db import get_db
 from ..models import (
@@ -39,7 +41,7 @@ from ..models import (
     WebCapture,
     WebPage,
 )
-from ..netutils import AddressSet, TargetError
+from ..netutils import TargetError, ip_sort_key
 from ..scanner import scanner_status
 from ..settings_store import WebCaptureSettings, get_section
 from .common import CaptureStarted, Paging, WebHostsPage, paged, paging_with
@@ -79,21 +81,45 @@ def _is_desktop_page(p: WebPage) -> bool:
     return (p.scheme or "").lower() in ("rdp", "vnc")
 
 
+def endpoint_url(scheme: str, ip: str, port: int) -> str:
+    """``scheme://ip[:port]/``: where the endpoint really is. Never built from a host name."""
+    return build_url((scheme or "http").lower(), ip, port)
+
+
+def _by_ip(url: str | None, ip: str) -> str | None:
+    """``url`` on the device IP. Older rows may still name a host (which can resolve elsewhere)."""
+    if not url or not ip:
+        return url
+    try:
+        return url if host_of(url) == ip.lower() else replace_host(url, ip)
+    except ValueError:
+        return None
+
+
+def virtual_host(p: WebPage) -> str | None:
+    """The name sent as Host/SNI (secondary label); None when the page was taken under the IP."""
+    name = p.virtual_host or (p.host_used if p.host_used and p.host_used != p.ip else None)
+    return name or None
+
+
 def web_page_out(p: WebPage) -> dict:
     return {
         "id": p.id,
         "uuid": p.uuid,
         "capture_id": p.capture_id,
-        "device_id": p.device_id,
-        "device_uuid": p.device.uuid if p.device_id and p.device else None,
-        "device_port_id": p.device_port_id,
         "ip": p.ip,
         "port": p.port,
         "scheme": p.scheme,
+        # Primary address of the page (links, titles): built from IP, port and scheme only.
+        "endpoint_url": endpoint_url(p.scheme, p.ip, p.port),
+        "device_id": p.device_id,
+        "device_uuid": p.device.uuid if p.device_id and p.device else None,
+        "device_port_id": p.device_port_id,
+        "virtual_host": virtual_host(p),
         "host_used": p.host_used,
         "kind": p.kind,
-        "url": p.url,
-        "final_url": p.final_url,
+        "url": _by_ip(p.url, p.ip),
+        "final_url": _by_ip(p.final_url, p.ip),
         "redirect_target": p.redirect_target,
         "external_redirect": p.external_redirect,
         "http_status": p.http_status,
@@ -216,6 +242,7 @@ def _web_services(dev_pages: list[WebPage]) -> list[dict]:
         svc = {
             "scheme": best.scheme,
             "port": best.port,
+            "endpoint_url": endpoint_url(best.scheme, best.ip, best.port),
             "ports": [best.port],
             "page_count": len(usable),
             "has_login": any(p.kind == WEB_PAGE_LOGIN for p in usable),
@@ -347,19 +374,21 @@ def start_web_capture(body: WebCaptureRequest, request: Request, db: Session = D
         spec = body.targets or ""
         target_text = spec.strip()
 
+    # Reject anything that looks like a raw URL submission
+    raw = (body.targets or "")
+    if "://" in raw or raw.strip().lower().startswith(("http:", "https:")):
+        raise HTTPException(422, "Arbitrary URLs are not accepted; provide IP, range, CIDR, or device UUIDs")
     try:
-        targets = AddressSet.from_specs(spec, allow_hostname=True)
+        targets = parse_ip_targets(spec)  # a host name is refused, never resolved
     except TargetError as exc:
         raise HTTPException(422, str(exc)) from exc
     if not targets:
         raise HTTPException(422, "No targets given")
     if len(targets) > cfg.max_addresses:
         raise HTTPException(422, f"Too many addresses ({len(targets)}); maximum is {cfg.max_addresses}")
-
-    # Reject anything that looks like a raw URL submission
-    raw = (body.targets or "")
-    if "://" in raw or raw.strip().lower().startswith(("http:", "https:")):
-        raise HTTPException(422, "Arbitrary URLs are not accepted; provide IP, range, CIDR, or device UUIDs")
+    scope_ranges = load_scope(db)
+    if not any(scope_ranges.allows(ip) for ip in targets.addresses()):
+        raise HTTPException(422, "No target is inside the configured network ranges; nothing would be captured")
 
     job = WebCapture(
         status=WEB_CAPTURE_QUEUED,
@@ -480,6 +509,9 @@ def live_rtsp_stream(page_id: int, db: Session = Depends(get_db), user: User = D
     if not url or not url.lower().startswith(("rtsp://", "rtsps://")):
         raise HTTPException(404, "No RTSP URL for this page")
     url = replace_host(url, page.ip)  # older pages may name a host: always stream from the device IP
+    dev_net = page.device.network_id if page.device is not None else None
+    if not load_scope(db).allows(page.ip, dev_net):
+        raise HTTPException(409, f"{page.ip} is out of scope (not inside the configured network ranges)")
     ok, reason = looks_like_rtsp(url)
     if not ok:
         raise HTTPException(502, reason)
@@ -525,6 +557,8 @@ def live_rtsp_by_port(
         raise HTTPException(409, "Live RTSP is not available in mock mode")
     if not ffmpeg_available():
         raise HTTPException(503, "ffmpeg unavailable on the server")
+    if not load_scope(db).allows(dev.current_ip, dev.network_id):
+        raise HTTPException(409, f"{dev.current_ip} is out of scope (not inside the configured network ranges)")
 
     # Prefer a previously discovered stream URL from web capture
     prior = db.scalar(
@@ -600,9 +634,10 @@ def web_hosts(
         hero = ranked[0]
         reachable = [p for p in dev_pages if _error_reason(p) is None]
         hosts.append({
-            "device_uuid": dev.uuid,
-            "hostname": dev.hostname,
             "ip": dev.current_ip,
+            "endpoint_url": endpoint_url(hero.scheme, hero.ip, hero.port),
+            "device_uuid": dev.uuid,
+            "hostname": dev.hostname,  # label only
             "device_status": dev.status,
             "capture_id": hero.capture_id,
             "captured_at": max(p.captured_at for p in dev_pages),
@@ -618,7 +653,7 @@ def web_hosts(
             "hero": web_page_out(hero),
             "services": _web_services(dev_pages),
         })
-    hosts.sort(key=lambda h: (h["screenshot_count"] == 0, h["reachable_count"] == 0, h["hostname"] or h["ip"]))
+    hosts.sort(key=lambda h: (h["screenshot_count"] == 0, h["reachable_count"] == 0, ip_sort_key(h["ip"])))
     return {"hosts": hosts[paging.offset:paging.offset + paging.page_size], "total": len(hosts),
             "page": paging.page, "page_size": paging.page_size}
 
@@ -700,14 +735,14 @@ def _preview_cards(dev_pages: list[WebPage]) -> list[dict]:
     """Gallery cards of one host: one per usable web service, or a single ``error`` card (its most
     representative page) when the host has no usable service."""
     dev = dev_pages[0].device
-    base = {"device_uuid": dev.uuid, "hostname": dev.hostname, "ip": dev.current_ip}
+    base = {"ip": dev.current_ip, "device_uuid": dev.uuid, "hostname": dev.hostname}
     services = _web_services(dev_pages)
     if services:
         return [_with_risk({
             **base,
             "key": f"{dev.uuid}:{s['scheme']}:{s['port']}",
             "status": "ok" if s["page"]["has_screenshot"] and s["page"]["error_reason"] is None else "no_preview",
-            "scheme": s["scheme"], "port": s["port"], "ports": s["ports"],
+            "scheme": s["scheme"], "port": s["port"], "ports": s["ports"], "endpoint_url": s["endpoint_url"],
             "page_count": s["page_count"], "has_login": s["has_login"],
             "captured_at": s["page"]["captured_at"], "page": s["page"],
         }, _exposure(s["scheme"], s["page"], login=s["has_login"] or s["basic_auth"],
@@ -719,7 +754,7 @@ def _preview_cards(dev_pages: list[WebPage]) -> list[dict]:
         "key": f"{dev.uuid}:{hero.scheme}:{hero.port}",
         "status": "error",
         "scheme": hero.scheme, "port": hero.port, "ports": sorted({p.port for p in dev_pages}),
-        "page_count": 0, "has_login": False,
+        "endpoint_url": page["endpoint_url"], "page_count": 0, "has_login": False,
         "captured_at": max(p.captured_at for p in dev_pages), "page": page,
     }, _exposure(hero.scheme, page))]
 
@@ -778,7 +813,8 @@ def web_previews(
     rank = {s: i for i, s in enumerate(PREVIEW_STATUSES)}
 
     def by_name(c: dict) -> tuple:
-        return (c["hostname"] or c["ip"]).lower(), c["ip"], c["port"]
+        # IP order: a host name is a label (and repeats across sites), never a sort or group key.
+        return ip_sort_key(c["ip"]), c["ip"], c["port"]
 
     if sort == "risk":
         cards.sort(key=lambda c: (-c["risk"], not c["is_new"], rank[c["status"]], *by_name(c)))
@@ -808,7 +844,7 @@ def device_web_interfaces(uuid: str, capture_id: int | None = Query(None), db: S
         .limit(50)
     ).all()
     if not runs:
-        return {"device_uuid": uuid, "capture_id": None, "captures": [], "pages": []}
+        return {"device_uuid": uuid, "capture_id": None, "captures": [], "pages": [], "recapture": None}
     by_run: dict[int, list[WebPage]] = {r.id: [] for r in runs}
     for p in db.scalars(select(WebPage).where(WebPage.device_id == dev.id, WebPage.capture_id.in_(by_run))):
         by_run[p.capture_id].append(p)
@@ -828,4 +864,29 @@ def device_web_interfaces(uuid: str, capture_id: int | None = Query(None), db: S
         "capture_id": chosen,
         "captures": captures,
         "pages": [web_page_out(p) for p in sorted(pages, key=lambda p: (p.port, p.kind, p.id))],
+        "recapture": _recapture_status(db, dev) if any(p.captured_by_name for p in pages) else None,
     }
+
+
+_RECAPTURE_STATE = {"queued": "pending", "running": "running", "failed": "failed", "cancelled": "failed"}
+
+
+def _recapture_status(db: Session, dev: Device) -> dict:
+    """Where the re-capture by IP of a device with pages captured through a host name stands.
+
+    ``state``: pending | running | failed | done | not_queued, with ``reason`` when it did not (or
+    could not) replace the pages, and ``capture_id`` of the job.
+    """
+    job = next((j for j in db.scalars(
+        select(WebCapture).where(WebCapture.requested_by == NAME_RECAPTURE_BY).order_by(WebCapture.id.desc())
+        .limit(20)) if dev.current_ip in (j.targets or "").split(",")), None)
+    if job is None:
+        reason = ("Web Capture is disabled in settings" if not get_section(db, WebCaptureSettings).enabled
+                  else "no open web port in inventory to capture again")
+        return {"state": "not_queued", "capture_id": None, "reason": reason}
+    state = _RECAPTURE_STATE.get(job.status, "done")
+    reason = job.error
+    if state in ("done", "failed") and not reason:
+        # e.g. "10.0.0.5: skipped, out of scope (...)": why this device kept its old pages
+        reason = next((ln for ln in (job.notes or "").splitlines() if ln.startswith(f"{dev.current_ip}:")), None)
+    return {"state": state, "capture_id": job.id, "reason": reason}

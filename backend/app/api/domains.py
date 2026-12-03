@@ -9,14 +9,13 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import String, and_, cast, func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..auth.deps import client_ip, current_user, require_admin
 from ..core.audit import audit
 from ..core.compare import device_label
 from ..core.domains.classify import records_summary
-from ..core.domains.inventory import load_context
 from ..core.domains.lookup import add_to_inventory, lookup_host
 from ..core.domains.manager import domain_has_active_scan, domain_scan_manager, enqueue_domain_scan
 from ..core.domains.runner import DEFAULT_PUBLIC_RESOLVERS, queue_port_scan
@@ -55,7 +54,7 @@ from ..models import (
 )
 from ..settings_store import DomainDiscoverySettings, _hhmm, get_section
 from .common import FULL_REPLACE, UNPAGED_LIST, Paging, Row, event_out, like_pattern, paged, port_out
-from .web_captures import web_page_out
+from .web_captures import endpoint_url, web_page_out
 
 router = APIRouter(prefix="/api", tags=["domains"])
 
@@ -244,15 +243,15 @@ def subdomain_aggregates(db: Session, rows) -> tuple[dict[int, dict], dict[int, 
             vulns[dev_id] = vulns.get(dev_id, 0) + n
             worst[dev_id] = _worse(worst.get(dev_id), sev)
         web = set(db.scalars(select(WebPage.device_id).where(WebPage.device_id.in_(dev_ids)).distinct()))
-    names = sorted({r.name for r in rows})
-    # Pages captured under a name count for a subdomain only when taken at one of its addresses:
-    # a device's host name may resolve (or have resolved) to a different server.
-    host_web: dict[tuple[str, str], str | None] = {}
-    if names:
-        for host, ip, uuid in db.execute(
-                select(WebPage.host_used, WebPage.ip, Device.uuid).join(Device, Device.id == WebPage.device_id, isouter=True)
-                .where(WebPage.host_used.in_(names)).distinct()).all():
-            host_web[(host, ip)] = host_web.get((host, ip)) or uuid
+    # Captured pages count for a subdomain by address only (one of its IPs), never by the host name
+    # they were labelled with: a name repeats across sites and may resolve to a different server.
+    addrs = sorted({ip for r in rows for ip in (r.ips or [])})
+    ip_web: dict[str, str | None] = {}
+    if addrs:
+        for ip, uuid in db.execute(
+                select(WebPage.ip, Device.uuid).join(Device, Device.id == WebPage.device_id, isouter=True)
+                .where(WebPage.ip.in_(addrs)).distinct()).all():
+            ip_web[ip] = ip_web.get(ip) or uuid
     out: dict[int, dict] = {}
     for r in rows:
         devs = linked[r.id]
@@ -261,7 +260,7 @@ def subdomain_aggregates(db: Session, rows) -> tuple[dict[int, dict], dict[int, 
         for dev in devs:
             sev = _worse(sev, worst.get(dev.id))
         web_dev = next((dev.uuid for dev in devs if dev.id in web), None)
-        named = [key for key in host_web if key[0] == r.name and key[1] in (r.ips or [])]
+        at_ip = [ip for ip in (r.ips or []) if ip in ip_web]
         out[r.id] = {
             "linked_devices": len(devs),
             "exposure_score": max((dev.exposure_score or 0 for dev in devs), default=None),
@@ -270,9 +269,9 @@ def subdomain_aggregates(db: Session, rows) -> tuple[dict[int, dict], dict[int, 
             "open_ports_count": sum(ports.get(dev.id, 0) for dev in devs) if devs else None,
             "vulns_count": sum(vulns.get(dev.id, 0) for dev in devs) if devs else None,
             "worst_severity": sev,
-            "has_web_preview": web_dev is not None or bool(named),
-            # Whose web preview page to open (/devices/{uuid}/web); None: only a host-name page without a device.
-            "web_device_uuid": web_dev or next((host_web[k] for k in named if host_web[k]), None),
+            "has_web_preview": web_dev is not None or bool(at_ip),
+            # Whose web preview page to open (/devices/{uuid}/web); None: only a page without a device.
+            "web_device_uuid": web_dev or next((ip_web[ip] for ip in at_ip if ip_web[ip]), None),
         }
     return out, linked
 
@@ -420,7 +419,7 @@ def lookup_port_scan(body: LookupIn, request: Request, db: Session = Depends(get
         raise HTTPException(409, f"{result['hostname']} does not resolve; nothing to scan")
     cfg = get_section(db, DomainDiscoverySettings)
     scan_id, targets, reason = queue_port_scan(
-        db, result["ips"], load_context(db, result["ips"]), cfg.port_scan_type, requested_by=user.username,
+        db, result["ips"], cfg.port_scan_type, requested_by=user.username,
         criteria=f"Manual lookup of {result['hostname']}",
     )
     if scan_id is None:
@@ -659,12 +658,11 @@ def get_subdomain(domain_id: int, subdomain_id: int, db: Session = Depends(get_d
                                        .order_by(ServiceBanner.seen_at.desc())).all():
             banners.setdefault(port_id, raw[:500])
     page_rows = db.scalars(select(WebPage).options(selectinload(WebPage.device))
-                           .where(or_(and_(WebPage.host_used == s.name, WebPage.ip.in_(s.ips or [])),
-                                      WebPage.device_id.in_(dev_ids)))
+                           .where(or_(WebPage.ip.in_(s.ips or []), WebPage.device_id.in_(dev_ids)))
                            .order_by(WebPage.captured_at.desc(), WebPage.id.desc()).limit(200)).all()
     pages: dict[tuple, WebPage] = {}
     for p in page_rows:  # newest capture of each endpoint only
-        pages.setdefault((p.device_id, p.ip, p.port, p.scheme, p.host_used, p.url), p)
+        pages.setdefault((p.device_id, p.ip, p.port, p.scheme, p.url), p)
     vuln_rows = db.execute(
         select(DevicePortVuln, DevicePort, Vulnerability)
         .join(DevicePort, DevicePort.id == DevicePortVuln.device_port_id)
@@ -681,15 +679,15 @@ def get_subdomain(domain_id: int, subdomain_id: int, db: Session = Depends(get_d
     primary = dev_by_id.get(s.device_id) or (devs[0] if devs else None)
 
     def port_web(p: DevicePort) -> dict:
+        # Matched by the device and port (its address), and linked by IP: the subdomain name may
+        # resolve somewhere else for whoever opens the link.
         own = [pg for pg in pages.values() if pg.device_port_id == p.id
                or (pg.device_id == p.device_id and pg.port == p.port)]
-        named = next((pg for pg in pages.values() if pg.host_used == s.name and pg.port == p.port
-                      and pg.scheme in ("http", "https")), None)
         scheme = p.http.scheme if p.http and p.http.scheme in ("http", "https") else next(
             (pg.scheme for pg in own if pg.scheme in ("http", "https")), None)
-        default = (scheme == "https" and p.port == 443) or (scheme == "http" and p.port == 80)
-        url = named.url if named else f"{scheme}://{s.name}{'' if default else f':{p.port}'}/" if scheme else None
-        return {"has_preview": bool(own) or named is not None, "url": url if p.is_open else None}
+        ip = dev_by_id[p.device_id].current_ip
+        url = endpoint_url(scheme, ip, p.port) if scheme and ip else None
+        return {"has_preview": bool(own), "url": url if p.is_open else None, "endpoint_url": url}
 
     return {
         **subdomain_out(s, primary.uuid if primary else None, {dev.current_ip: dev for dev in devs}, aggs[s.id]),
@@ -731,7 +729,7 @@ def subdomain_port_scan(domain_id: int, subdomain_id: int, request: Request, db:
     if not ips:
         raise HTTPException(409, f"{s.name} does not resolve; nothing to scan")
     cfg = get_section(db, DomainDiscoverySettings)
-    scan_id, targets, reason = queue_port_scan(db, ips, load_context(db, ips), cfg.port_scan_type,
+    scan_id, targets, reason = queue_port_scan(db, ips, cfg.port_scan_type,
                                                requested_by=user.username, criteria=f"Subdomain {s.name}")
     if scan_id is None:
         raise HTTPException(409, f"No port scan queued: {reason}")

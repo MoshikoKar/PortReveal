@@ -5,12 +5,12 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from urllib.parse import urljoin, urlsplit
 
 from .classify import BLANK_PAGE_REASON, auth_challenge_scheme, unusable_page_reason
-from .target import DevicePin, build_url, url_host
+from .target import DevicePin, build_url, host_of, url_host
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,9 @@ class ScreenshotResult:
     auth_scheme: str | None = None
     # A main-frame navigation to another server that was blocked (the page leaves the device).
     left_device: str | None = None
+    # Hosts of other servers the page tried to load from (scripts, images, frames, API calls): every
+    # such request is aborted, never sent. Recorded as "out of scope" information.
+    blocked: list[str] = field(default_factory=list)
 
 
 def playwright_available() -> bool:
@@ -178,6 +181,59 @@ def _settle(page, navs: list[int], budget_ms: int, cancel_check: Callable[[], bo
         page.wait_for_timeout(300)  # still blank: give a late render / redirect more time
 
 
+# A screenshot whose pixels barely vary (all white / one colour) shows nothing, whatever the DOM says
+# (sized but empty <img>/<input>/<button>, a CSS background that never loaded).
+BLANK_STDDEV = 2.0
+
+
+def is_blank_image(png_bytes: bytes) -> bool:
+    """True when the image is (nearly) one uniform colour. Unreadable images are not judged blank."""
+    try:
+        from PIL import Image, ImageStat
+
+        img = Image.open(BytesIO(png_bytes)).convert("L")
+        return ImageStat.Stat(img).stddev[0] < BLANK_STDDEV
+    except Exception:
+        return False
+
+
+def make_route_handler(pin: DevicePin, main_frame, left: list[str], blocked: list[str]):
+    """Playwright route handler: only the device itself is ever contacted.
+
+    A request to the device IP or one of its own names goes to the device IP (a name travels only
+    as Host header / SNI). Any other request - main-frame navigation or subresource (script, image,
+    frame, XHR) - is aborted and recorded: a page on the device can never load or run content from
+    another server, internal or external. Navigations away are also listed in ``left``.
+    """
+
+    def handler(route):
+        req = route.request
+        if not pin.owns(req.url):
+            if req.is_navigation_request() and req.frame == main_frame:
+                left.append(req.url)
+            elif not req.url.startswith(("data:", "blob:", "about:")):
+                host = host_of(req.url) or req.url.split(":", 1)[0]
+                if host not in blocked:
+                    blocked.append(host)
+            return route.abort()
+        nav = req.is_navigation_request() and req.frame == main_frame
+        send_url, name = pin.connect(req.url)
+        if name:
+            headers = {**req.headers, "host": pin.host_header(req.url) or name}
+            try:
+                return route.fulfill(response=route.fetch(url=send_url, headers=headers, max_redirects=0))
+            except Exception:
+                return route.abort()  # never let Chromium retry the name by DNS
+        if req.url.startswith("https:"):
+            try:
+                return route.fulfill(response=route.fetch(max_redirects=0 if nav else 20))
+            except Exception:
+                pass
+        return route.continue_()  # the URL already names the device IP
+
+    return handler
+
+
 def resolver_rules(pin: DevicePin) -> str | None:
     """Chromium ``--host-resolver-rules`` mapping each of the device's names to its IP, so even
     connections the route handler never sees (WebSockets) cannot follow DNS to another server."""
@@ -239,38 +295,14 @@ def take_screenshot(
                 page = context.new_page()
                 page.set_default_timeout(timeout_ms)
 
-                # Every HTTPS request is proxied through the API client (which honours
-                # ignore_https_errors) instead of letting Chromium's TLS stack reject internal
-                # IIS/appliance certs outright (e.g. ERR_SSL_KEY_USAGE_INCOMPATIBLE) - also when an
-                # http:// start redirects to https later. If the proxy cannot connect either,
-                # Chromium gets a direct try. Redirects are still issued back to the browser, so
-                # the device guard below still applies.
-                # A request to one of the device's names is sent to the device IP (Host header =
-                # the name): the API client resolves names by DNS, which may point elsewhere.
+                # Every HTTPS request to the device is proxied through the API client (which
+                # honours ignore_https_errors) instead of letting Chromium's TLS stack reject internal
+                # IIS/appliance certs outright (e.g. ERR_SSL_KEY_USAGE_INCOMPATIBLE). Redirects are
+                # issued back to the browser, so the device guard applies to every hop. Requests to
+                # any other server are aborted (see make_route_handler).
                 left: list[str] = []
-
-                def _route_handler(route):
-                    req = route.request
-                    if req.url.startswith("file:"):
-                        return route.abort()
-                    nav = req.is_navigation_request() and req.frame == page.main_frame
-                    owned = pin.owns(req.url)
-                    if nav and not owned:
-                        left.append(req.url)
-                        return route.abort()
-                    send_url, name = pin.connect(req.url) if owned else (req.url, None)
-                    if name:
-                        headers = {**req.headers, "host": pin.host_header(req.url) or name}
-                        try:
-                            return route.fulfill(response=route.fetch(url=send_url, headers=headers, max_redirects=0))
-                        except Exception:
-                            return route.abort()  # never let Chromium retry the name by DNS
-                    if req.url.startswith("https:"):
-                        try:
-                            return route.fulfill(response=route.fetch(max_redirects=0 if nav else 20))
-                        except Exception:
-                            pass
-                    return route.continue_()
+                blocked: list[str] = []
+                _route_handler = make_route_handler(pin, page.main_frame, left, blocked)
 
                 navs = [0]
                 auth: list[str] = []
@@ -311,7 +343,8 @@ def take_screenshot(
                     return ScreenshotResult(status="skipped", error="cancelled")
                 if left:
                     # The page sends the browser to another server: that page is not this device.
-                    return ScreenshotResult(status="skipped", error=OFF_DEVICE_ERROR, left_device=left[0])
+                    return ScreenshotResult(status="skipped", error=OFF_DEVICE_ERROR, left_device=left[0],
+                                            blocked=blocked)
                 current = page.url or ""
                 if current.startswith("chrome-error:"):
                     return ScreenshotResult(status="failed", error=_load_error(start_url, nav_failure))
@@ -328,7 +361,7 @@ def take_screenshot(
                 if not state.get("visible"):
                     return ScreenshotResult(
                         status="skipped", error=BLANK_PAGE_REASON, title=title, body_text=body_text,
-                        auth_scheme=auth_scheme, final_url=current or None,
+                        auth_scheme=auth_scheme, final_url=current or None, blocked=blocked,
                     )
                 # Probe-time HTML can look like a real SPA shell; after JS the page may only be
                 # "Not Found" or a stock Tomcat/IIS welcome - treat those as unusable. A page
@@ -336,12 +369,17 @@ def take_screenshot(
                 reason = None if auth_scheme else unusable_page_reason(200, title, body_text=body_text)
                 if reason:
                     return ScreenshotResult(
-                        status="skipped", error=reason, title=title, body_text=body_text
+                        status="skipped", error=reason, title=title, body_text=body_text, blocked=blocked,
                     )
                 png = page.screenshot(type="png", full_page=False)
+                if is_blank_image(png):
+                    return ScreenshotResult(
+                        status="skipped", error=BLANK_PAGE_REASON, title=title, body_text=body_text,
+                        auth_scheme=auth_scheme, final_url=current or None, blocked=blocked,
+                    )
                 return ScreenshotResult(
                     status="captured", data=_to_webp(png), title=title, body_text=body_text,
-                    auth_scheme=auth_scheme, final_url=current or None,
+                    auth_scheme=auth_scheme, final_url=current or None, blocked=blocked,
                 )
             finally:
                 browser.close()

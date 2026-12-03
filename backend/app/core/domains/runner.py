@@ -48,10 +48,10 @@ from ...netutils import AddressSet
 from ...scanner.types import ScanCancelled, ScanContext
 from ...settings_store import DomainDiscoverySettings, get_section
 from . import tools
-from .classify import classify_exposure, compute_flags, is_private_ip, wildcard_marked
+from .classify import classify_exposure, compute_flags, wildcard_marked
 from .diff import Snap, diff_snapshots, gone_change, wildcard_changes, zone_transfer_changes
 from .dnsops import Answer, AxfrRefused, DnsClient, RateLimiter, random_label
-from .inventory import InventoryContext, load_context
+from .inventory import load_context
 from .mock import MOCK_NOTE, MockDns, mock_passive
 from .progress import DONE, FAILED, QUERIES_PER_CANDIDATE, Progress
 from .providers import provider_keys, write_provider_config
@@ -497,23 +497,26 @@ def _ipv4(ip: str) -> bool:
         return False
 
 
-def queue_port_scan(db, ips: list[str], inv: InventoryContext, scan_type: str, *, requested_by: str,
+def queue_port_scan(db, ips: list[str], scan_type: str, *, requested_by: str,
                     criteria: str) -> tuple[int | None, list[str], str | None]:
     """Port scan for addresses that belong to names inside a configured domain, in the normal scan
-    queue (existing profiles and exclusions). Addresses inside configured networks and public ones are
-    allowed; private addresses outside every configured network are not probed. IPv4 only (nmap
-    profiles here are IPv4). Returns (scan id, queued addresses, reason when nothing was queued)."""
+    queue (existing profiles and exclusions). Only addresses inside the configured network ranges are
+    scanned: a DNS answer never chooses a target outside them (public or another site's), however the
+    name resolves. IPv4 only (nmap profiles here are IPv4). Returns (scan id, queued addresses, reason
+    when nothing was queued)."""
     from ...scanner import scanner_status
     from ..manager import create_scan
     from ..runner import exclusion_set
+    from ..scope import OUT_OF_SCOPE, load_scope
 
     candidates_ = sorted({ip for ip in ips if _ipv4(ip)}, key=lambda v: tuple(int(p) for p in v.split(".")))
     if not candidates_:
         return None, [], "no IPv4 addresses"
     excluded = exclusion_set(db)
-    allowed = [ip for ip in candidates_ if ip not in excluded and (inv.in_networks(ip) or not is_private_ip(ip))]
+    scope = load_scope(db)
+    allowed = [ip for ip in candidates_ if ip not in excluded and scope.allows(ip)]
     if not allowed:
-        return None, [], "all addresses are excluded or private outside the configured networks"
+        return None, [], f"all addresses are excluded or {OUT_OF_SCOPE} (outside the configured network ranges)"
     if scanner_status().effective_mode == "unavailable":
         return None, [], "scanner unavailable"
     scan = create_scan(db, scan_type, targets=AddressSet.from_specs(allowed), requested_by=requested_by,
@@ -635,7 +638,7 @@ def persist(db, plan: Plan, out: Outcome, cfg: DomainDiscoverySettings, pg: Prog
     else:
         pg.start("port_scan", total=len(new_ips), unit="addresses")
         port_scan_id, queued, port_note = queue_port_scan(
-            db, new_ips, inv, cfg.port_scan_type, requested_by=f"domain scan #{job.id}",
+            db, new_ips, cfg.port_scan_type, requested_by=f"domain scan #{job.id}",
             criteria=f"New addresses from the domain scan of {domain.name}",
         )
         job.port_scan_id = port_scan_id

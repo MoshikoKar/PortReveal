@@ -73,18 +73,48 @@ function hostOf(url: string | null): string | null {
   }
 }
 
-/** The address a person would open for this endpoint (browser, RTSP, or RDP/VNC client).
- *  Always the device IP: a host name may resolve to a different server. */
+const isDefaultPort = (scheme: string, port: number) =>
+  (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80);
+
+/** scheme://ip[:port]/ of the endpoint, from the server's `endpoint_url` (built from IP, port and
+ *  scheme). Never a host name: a name may resolve to a different server. */
 export function endpointUrl(p: WebPage): string {
-  if ((isRtspPage(p) || isDesktopPage(p)) && !p.captured_by_name) return p.final_url || p.url;
-  const def = (p.scheme === 'https' && p.port === 443) || (p.scheme === 'http' && p.port === 80);
+  if (p.endpoint_url) return p.endpoint_url;
   const host = p.ip.includes(':') ? `[${p.ip}]` : p.ip;
-  return `${p.scheme}://${host}${def ? '' : `:${p.port}`}/`;
+  return `${p.scheme}://${host}${isDefaultPort(p.scheme, p.port) ? '' : `:${p.port}`}/`;
 }
 
-/** Where "Open live" goes: the page itself, or the device IP for pages captured through a name. */
+/** `url`'s path and query on the device endpoint: the host part of a stored URL is never used. */
+export function onEndpoint(p: WebPage, url: string | null): string {
+  return `${endpointUrl(p).replace(/\/$/, '')}${pathOf(url)}`;
+}
+
+/** Where "Open live" goes: the page the capture landed on, at the device IP. */
 export function liveUrl(p: WebPage): string {
-  return p.captured_by_name ? endpointUrl(p) : (p.final_url || p.url);
+  return onEndpoint(p, p.final_url || p.url);
+}
+
+/** "10.0.0.5:8080" - the IP-first label of a page. */
+export const pageAddress = (p: WebPage) => `${p.ip.includes(':') ? `[${p.ip}]` : p.ip}:${p.port}`;
+
+/** The same page addressed by its virtual-host name, for copying (opening it uses the reader's DNS). */
+export function nameUrl(p: WebPage): string | null {
+  if (!p.virtual_host) return null;
+  return `${p.scheme}://${p.virtual_host}${isDefaultPort(p.scheme, p.port) ? '' : `:${p.port}`}${pathOf(p.final_url || p.url)}`;
+}
+
+/** Secondary action for virtual-host pages: copy the name-based URL (never a link that resolves it). */
+export function CopyNameUrl({ p }: { p: WebPage }) {
+  const [copied, setCopied] = useState(false);
+  const url = nameUrl(p);
+  if (!url) return null;
+  const copy = () => { void navigator.clipboard?.writeText(url).then(() => setCopied(true), () => setCopied(false)); };
+  return (
+    <button type="button" className="btn sm ghost" onClick={copy}
+      title={`Copy ${url}. Opening it uses your own DNS, which may reach a different server than ${p.ip}.`}>
+      {copied ? 'Copied' : 'Copy name URL'}
+    </button>
+  );
 }
 
 /** "name -> addresses" lines for device names that resolve to another server. */
@@ -145,7 +175,7 @@ export function shotNote(p: WebPage): string {
 export function PageFlags({ p }: { p: WebPage }) {
   return (
     <>
-      {p.captured_by_name && <span className="badge medium" title="Captured through a host name before captures were pinned to the device IP: this page may belong to another server. Capture again to refresh it by IP.">captured by name</span>}
+      {p.captured_by_name && <span className="badge medium" title="Captured through a host name before captures were pinned to the device IP: this page may belong to another server. A re-capture by IP replaces it.">pending recapture</span>}
       {elsewhereText(p) && <span className="badge outline" title={`${elsewhereText(p)}, not to this device. Captured at the device IP only.`}>name resolves elsewhere</span>}
       {p.external_redirect && <span className="badge medium" title={p.redirect_target ?? undefined}>leaves device</span>}
       {p.tls_verified === false && <span className="badge outline" title="Certificate was not verified">TLS unverified</span>}
@@ -157,17 +187,18 @@ export function PageFlags({ p }: { p: WebPage }) {
 export function ShotTile({ p, onOpen }: { p: WebPage; onOpen?: () => void }) {
   const finalPath = pathOf(p.final_url);
   const redirected = p.final_url && p.final_url !== p.url;
-  // Same host and path (e.g. http -> https): only the full address shows what changed
-  const fullTarget = hostOf(p.final_url) !== hostOf(p.url) || finalPath === pathOf(p.url);
+  // Same path (e.g. http -> https): only the full address shows what changed
+  const fullTarget = finalPath === pathOf(p.url);
   const rtsp = isRtspPage(p);
   const desktop = isDesktopPage(p);
   const title = pageTitle(p.title);
+  const alt = `${pageAddress(p)}${title ? ` - ${title}` : ''}`;
   return (
     <article className="shot">
       {isUsefulShot(p) ? (
         <button className="shot-img" onClick={onOpen} title={rtsp ? 'Open stream' : 'Open preview'}>
           {/* width/height only hint the 16:10 tile ratio; CSS sizes the image. */}
-          <ShotImg src={shotUrl(p)} alt={title ?? p.url} loading="lazy" decoding="async" width={320} height={200} />
+          <ShotImg src={shotUrl(p)} alt={alt} loading="lazy" decoding="async" width={320} height={200} />
         </button>
       ) : (
         <div className="shot-img shot-ph"><span>{shotNote(p)}</span></div>
@@ -179,8 +210,8 @@ export function ShotTile({ p, onOpen }: { p: WebPage; onOpen?: () => void }) {
           <PageFlags p={p} />
         </div>
         <div className="shot-title" title={title ?? undefined}>{title ?? <span className="muted">Untitled</span>}</div>
-        <div className="mono small muted shot-path" title={p.url}>
-          {rtsp || desktop ? (p.final_url || p.url) : <>{pathOf(p.url)}{redirected && <> → {fullTarget ? p.final_url : finalPath}</>}</>}
+        <div className="mono small muted shot-path" title={liveUrl(p)}>
+          {rtsp || desktop ? liveUrl(p) : <>{pathOf(p.url)}{redirected && <> → {fullTarget ? liveUrl(p) : finalPath}</>}</>}
         </div>
       </div>
     </article>
@@ -264,7 +295,7 @@ export function Lightbox({ pages, index, onIndex, onClose, total, onEnd, side, f
       className="lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label={`${rtsp ? 'Stream' : 'Screenshot'} of ${title ?? `${p.host_used}:${p.port}`}`}
+      aria-label={`${rtsp ? 'Stream' : 'Screenshot'} of ${pageAddress(p)}${title ? `, ${title}` : ''}`}
       tabIndex={-1}
       ref={ref}
       onKeyDown={onKeyDown}
@@ -280,7 +311,7 @@ export function Lightbox({ pages, index, onIndex, onClose, total, onEnd, side, f
             />
           </div>
         ) : p.has_screenshot ? (
-          <ShotImg src={shotUrl(p)} alt={title ?? p.url} decoding="async" />
+          <ShotImg src={shotUrl(p)} alt={`${pageAddress(p)}${title ? ` - ${title}` : ''}`} decoding="async" />
         ) : (
           <div className="rtsp-ph" style={{ minWidth: 320, minHeight: 200 }}><span>{shotNote(p)}</span></div>
         )}
@@ -304,11 +335,11 @@ export function Lightbox({ pages, index, onIndex, onClose, total, onEnd, side, f
         </div>
         {side?.(index)}
         <dl className="dl compact">
-          <dt>Host</dt><dd className="mono">{p.ip}:{p.port}</dd>
-          {p.host_used !== p.ip && <><dt>Virtual host</dt><dd className="mono small">{p.host_used} <span className="muted">(sent as Host header to {p.ip})</span></dd></>}
+          <dt>Host</dt><dd className="mono">{pageAddress(p)}</dd>
+          {p.virtual_host && <><dt>Virtual host</dt><dd className="mono small">{p.virtual_host} <span className="muted">(label; sent as Host header to {p.ip})</span></dd></>}
           {elsewhereText(p) && <><dt>Name</dt><dd className="small">{elsewhereText(p)} - not this device, never captured</dd></>}
-          <dt>URL</dt><dd className="mono small">{p.url}</dd>
-          {p.final_url && p.final_url !== p.url && <><dt>Landed on</dt><dd className="mono small">{p.final_url}</dd></>}
+          <dt>URL</dt><dd className="mono small">{onEndpoint(p, p.url)}</dd>
+          {p.final_url && p.final_url !== p.url && <><dt>Landed on</dt><dd className="mono small">{liveUrl(p)}</dd></>}
           {p.server_header && <><dt>Server</dt><dd>{p.server_header}</dd></>}
           {p.content_type && <><dt>Content type</dt><dd className="small">{p.content_type}</dd></>}
           <dt>Captured</dt><dd>{fmtTime(p.captured_at, true)} <span className="muted">({relTime(p.captured_at)})</span></dd>
@@ -321,6 +352,7 @@ export function Lightbox({ pages, index, onIndex, onClose, total, onEnd, side, f
           ) : (
             <a className="btn sm" href={live} target="_blank" rel="noreferrer">Open live site ↗</a>
           )}
+          {!rtsp && <CopyNameUrl p={p} />}
           {p.has_screenshot && (
             <a className="btn sm ghost" href={shotUrl(p)} target="_blank" rel="noreferrer">Full-size image</a>
           )}

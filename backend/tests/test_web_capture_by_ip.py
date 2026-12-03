@@ -139,14 +139,16 @@ def test_redirect_to_own_name_is_followed_on_the_device_ip(http_log):
     assert hop["host_header"] == f"{NAME}:8080"
 
 
-def test_redirect_to_unknown_name_followed_only_when_it_resolves_to_the_device():
-    same = DevicePin(DEVICE_IP, (), fake_resolver({"alias.site-b.example": (DEVICE_IP,)}))
-    assert same.owns("http://alias.site-b.example/")
-    elsewhere = DevicePin(DEVICE_IP, (), fake_resolver({"alias.site-b.example": (DEVICE_IP, OTHER_IP)}))
-    assert not elsewhere.owns("http://alias.site-b.example/")  # split answer: may land on another server
-    assert not same.owns("http://unresolvable.example/")
-    assert not same.owns(f"http://{OTHER_IP}/")
-    assert not same.owns(f"ftp://{DEVICE_IP}/")
+def test_unknown_name_is_never_owned_whatever_it_resolves_to():
+    """Ownership is the device IP or its own names: DNS is never asked, even when it points here."""
+    resolve = fake_resolver({"alias.site-b.example": (DEVICE_IP,)})
+    pin = DevicePin(DEVICE_IP, (), resolve)
+    assert not pin.owns("http://alias.site-b.example/")
+    assert not pin.owns("http://unresolvable.example/")
+    assert not pin.owns(f"http://{OTHER_IP}/")
+    assert not pin.owns(f"ftp://{DEVICE_IP}/")
+    assert pin.owns(f"http://{DEVICE_IP}:8080/x")
+    assert resolve.calls == []
 
 
 def test_pin_rewrites_to_ip_and_reports_names_resolving_elsewhere():

@@ -9,9 +9,10 @@ from ..auth.deps import client_ip, current_user, require_admin
 from ..core.audit import audit
 from ..core.manager import create_scan, manager, network_has_active_scan
 from ..core.mockdata import scan_visible
+from ..core.scope import parse_ip_targets
 from ..db import get_db
 from ..models import SCAN_ACTIVE_STATES, SCAN_FULL, SCAN_QUEUED, SCAN_RUNNING, SCAN_TYPES, Device, Event, Network, Scan, User
-from ..netutils import MAX_SCAN_ADDRESSES, AddressSet, TargetError
+from ..netutils import MAX_SCAN_ADDRESSES, TargetError
 from ..scanner import scanner_status
 from .common import Paging, ScansStarted, event_out, paged, scan_out
 
@@ -115,7 +116,7 @@ def start_scan(body: ScanRequest, request: Request, db: Session = Depends(get_db
         else:
             spec = body.targets or ""
         try:
-            targets = AddressSet.from_specs(spec, allow_hostname=True)
+            targets = parse_ip_targets(spec)  # a host name is refused, never resolved by DNS
         except TargetError as exc:
             raise HTTPException(422, str(exc)) from exc
         if not targets:

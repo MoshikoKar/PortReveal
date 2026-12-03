@@ -1,5 +1,6 @@
 """End-to-end: a page captured through a host name (older versions) is flagged on the device's Web
-preview, and "Open live" goes to the device IP, never to the name.
+preview as pending recapture, titles are IP-first, and "Open live" goes to the device IP, never to the
+name (no link on the page names it).
 
 Reuses the live app + headless Chromium fixtures from test_e2e_smoke. Marked `e2e`; run with
 `npm run test:e2e`.
@@ -43,7 +44,7 @@ def _seed_page_captured_by_name(database_url: str) -> str:
     return uuid
 
 
-def test_page_captured_by_name_is_flagged_and_opens_by_ip(live_app, browser):  # noqa: F811
+def test_page_captured_by_name_is_pending_recapture_ip_first_and_opens_by_ip(live_app, browser):  # noqa: F811
     from playwright.sync_api import expect
 
     uuid = _seed_page_captured_by_name(live_app["database_url"])
@@ -55,10 +56,18 @@ def test_page_captured_by_name_is_flagged_and_opens_by_ip(live_app, browser):  #
         _sign_in(page, base)
         page.goto(f"{base}/devices/{uuid}/web")
         expect(page.get_by_text("captured through the host name", exact=False)).to_be_visible(timeout=15_000)
+        expect(page.get_by_text("pending recapture", exact=True).first).to_be_visible()
         expect(page.get_by_text("Name resolves elsewhere", exact=False)).to_be_visible()
+        # IP first in the title and breadcrumb; the name only as a secondary label
+        expect(page.locator("h1 .page-title-ellipsis")).to_have_text(DEVICE_IP)
+        expect(page.locator(".page-head-main .muted.small")).to_contain_text(DEVICE_IP)
         live = page.get_by_role("link", name="Open live ↗")
         expect(live).to_have_attribute("href", f"http://{DEVICE_IP}:8080/")
         expect(page.get_by_role("heading", name=f"http://{DEVICE_IP}:8080")).to_be_visible()
+        expect(page.locator(f'a[href*="{NAME}"]')).to_have_count(0)
+        expect(page.get_by_role("button", name="Copy name URL")).to_be_visible()
+        # No horizontal scroll from the longer labels
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         assert not errors, errors
     finally:
         page.close()

@@ -97,10 +97,10 @@ class DevicePin:
     resolve: Resolver = system_resolve
 
     def owns(self, url: str) -> bool:
-        """The URL is this device: its IP, one of its own names, or a name that resolves only to it.
+        """The URL is this device: its IP or one of its own (inventory) names. Never decided by DNS.
 
-        Any other host (another IP, a name that resolves elsewhere or not at all) is a different
-        server: never requested as if it were this device.
+        Any other host (another IP, any other name, whatever it resolves to) is a different server:
+        never requested, neither as this device nor at its own address.
         """
         try:
             if urlsplit(url).scheme not in WEB_SCHEMES:
@@ -110,12 +110,7 @@ class DevicePin:
         host = host_of(url)
         if not host:
             return False
-        if host == self.ip or host in self.names:
-            return True
-        if is_ip(host):
-            return False
-        addrs = self.resolve(host)
-        return bool(addrs) and set(addrs) == {self.ip}
+        return host == self.ip or host in self.names
 
     def connect(self, url: str) -> tuple[str, str | None]:
         """(URL to send, virtual host). The URL always names the device IP; the virtual host is the

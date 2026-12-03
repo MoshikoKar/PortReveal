@@ -5,6 +5,7 @@ import { EventTable } from '../components/EventTable';
 import { SubdomainDevicesCard, SubdomainPortsCard, SubdomainScoreBadges, SubdomainVulnsCard, SubdomainWebCard } from '../components/SubdomainIntel';
 import { Card, Empty, ErrorBox, Loading, Pager } from '../components/ui';
 import { WebCaptureDialog } from '../components/WebCaptureDialog';
+import { liveUrl } from '../components/WebShots';
 import { useApp } from '../context';
 import {
   EXPOSURE_BADGE, EXPOSURE_LABELS, EXPOSURE_TIPS, ROW_STATUS, SOURCE_LABELS, SOURCE_TIPS, collapseHistory, hostingLabel,
@@ -128,7 +129,7 @@ export default function SubdomainDetail() {
 
       <div className="grid halves">
         <SubdomainWebCard pages={s.web_pages} captureAction={captureButton}
-          onOpen={(p) => (p.device_uuid ? nav(`/devices/${p.device_uuid}/web`) : window.open(p.url, '_blank', 'noopener'))} />
+          onOpen={(p) => (p.device_uuid ? nav(`/devices/${p.device_uuid}/web`) : window.open(liveUrl(p), '_blank', 'noopener'))} />
         <SubdomainVulnsCard s={s} />
       </div>
 

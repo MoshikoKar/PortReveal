@@ -18,6 +18,7 @@ from app.models import (
     WebCapture,
     WebPage,
 )
+from tests.helpers import make_network
 from tests.test_domains import client, csrf, make_domain  # noqa: F401  (client is a pytest fixture)
 
 
@@ -105,7 +106,7 @@ def test_aggregates_for_zero_one_and_many_linked_devices(client, db):  # noqa: F
     assert [(p["port"], p["ip"]) for p in detail["ports"]] == [(22, "198.51.100.2"), (80, "198.51.100.3"),
                                                               (443, "198.51.100.3")]
     p443 = next(p for p in detail["ports"] if p["port"] == 443)
-    assert p443["has_preview"] is True and p443["url"] == "https://many.example.com/"
+    assert p443["has_preview"] is True and p443["url"] == "https://198.51.100.3/"  # the device IP, never the name
     assert next(p for p in detail["ports"] if p["port"] == 22)["has_preview"] is False
     assert detail["vulns"]["total"] == 2
     assert detail["vulns"]["by_severity"] == {"critical": 1, "high": 0, "medium": 1, "low": 0, "unknown": 0}
@@ -202,6 +203,7 @@ def test_list_endpoint_query_count_does_not_grow_with_rows(client, db):  # noqa:
 
 
 def test_port_scan_now_queues_the_existing_scan(client, db):  # noqa: F811
+    make_network(db, "198.51.100.0/24", name="Owned")  # only addresses in configured ranges are scanned
     d = make_domain(db)
     s = _sub(db, d, "app.example.com", ["198.51.100.30"])
     gone = _sub(db, d, "nowhere.example.com", [])

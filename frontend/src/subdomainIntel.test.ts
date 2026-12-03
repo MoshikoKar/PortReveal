@@ -109,7 +109,7 @@ describe('subdomain detail cards', () => {
     expect(filled).toContain('subdomain-web-grid');
     expect(filled).toContain('/api/web-pages/11/screenshot');
     expect(filled).toContain('class="sd-web-url');
-    expect(filled).toContain('title="https://www.example.com/very/long/path"');
+    expect(filled).toContain('title="https://198.51.100.10/very/long/path"');
   });
 
   it('vulnerabilities: not scanned / none / severity summary and top findings', () => {

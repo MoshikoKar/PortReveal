@@ -133,6 +133,10 @@ async def lifespan(app: FastAPI):
         log.warning("%s not found - Domain scan passive/wordlist steps are disabled until installed "
                     "(npm run setup:capture-tools on Windows, npm run setup on Linux)", "/".join(missing))
     seed_dev()
+    if not s.background_jobs:
+        # The worker (when it runs) queues this itself; without one, still queue it so pages captured
+        # through a host name show "pending recapture" instead of silently staying as they are.
+        web_capture_manager.queue_name_recapture()
     # One process per deployment owns the background threads; other uvicorn workers serve HTTP only.
     # Non-owners poll the advisory lock so a dead owner fails over without a full process restart.
     owns_background = s.background_jobs and acquire_background_leadership(get_engine())

@@ -8,7 +8,9 @@ signal first, and every device can be claimed by at most one host per scan:
   2. Same IP as a known device, unless the evidence says it is a different
      machine (different MAC, or different non-generic hostname).
   3. Same non-generic hostname as exactly one unclaimed known device whose MAC
-     does not contradict -> the device moved to a new IP.
+     does not contradict, in the same network -> the device moved to a new IP. A
+     name is never evidence across networks: short names (dev, mail, git) and DNS
+     suffixes repeat between sites, so equal names there are different machines.
   4. Otherwise: a new device. When identity is uncertain we prefer creating a
      new device over wrongly merging two machines.
 """
@@ -188,6 +190,7 @@ def match_hosts_detailed(
         candidates = [
             d for d in by_name.get(hn, [])
             if id(d) not in claimed
+            and not other_network(d, h.ip)  # same name in another site: another machine
             and not (host_mac and normalize_mac(d.mac) and normalize_mac(d.mac) != host_mac)
             and not _held_by_other_machine(d, host_mac, usable_mac)
         ]

@@ -32,7 +32,7 @@ function PreviewCard({ c, onOpen, recapture, onRecapture }: {
 }) {
   const p = c.page;
   const to = `/devices/${c.device_uuid}/web`;
-  const name = c.hostname ?? c.ip;
+  const name = c.ip; // IP first: the host name is a secondary label only
   const title = pageTitle(p.title);
   // The worst finding gets the band when it needs attention; the rest are badges
   const flag = c.risk >= ATTENTION_RISK ? c.exposure[0] : undefined;
@@ -65,8 +65,8 @@ function PreviewCard({ c, onOpen, recapture, onRecapture }: {
             <HttpBadge status={p.http_status} rtsp={isRtspPage(p)} />
           </span>
         </div>
-        <div className="mono small muted shot-title" title={endpointUrl(p)}>
-          {endpointUrl(p)}
+        <div className="mono small muted shot-title" title={c.hostname ? `${endpointUrl(p)} · host name ${c.hostname} (label only)` : endpointUrl(p)}>
+          {endpointUrl(p)}{c.hostname && <> · {c.hostname}</>}
         </div>
         {title ? <div className="small shot-title" title={title}>{title}</div>
           : p.server_header && <div className="small muted shot-title" title={`Server header: ${p.server_header}`}>{p.server_header}</div>}
@@ -197,7 +197,7 @@ export default function WebHosts() {
 
   // Re-capture: capture the device again, wait for the job, then swap in that device's new cards.
   const recapture = useCallback(async (c: WebPreviewCard) => {
-    const name = c.hostname ?? c.ip;
+    const name = c.ip;
     setRecaptures((r) => ({ ...r, [c.device_uuid]: { running: true } }));
     setAnnounce(`Re-capturing ${name}`);
     try {
@@ -282,7 +282,7 @@ export default function WebHosts() {
           onChange={(e) => setPortInput(e.target.value)} />
         <select aria-label="Sort" value={filters.sort} onChange={(e) => update({ sort: e.target.value as WebFilters['sort'] })}>
           <option value="risk">Riskiest first</option>
-          <option value="name">Host name</option>
+          <option value="name">Address</option>
           <option value="oldest">Oldest capture</option>
         </select>
         <label className="check small" title="Hosts of networks archived in Settings > Networks are hidden by default">
@@ -366,7 +366,7 @@ export default function WebHosts() {
                 ))}
                 {c.is_new && <div><span className="badge accent">New since last capture</span></div>}
                 <p className="small" style={{ margin: 0 }}>
-                  Device <Link to={`/devices/${c.device_uuid}/web`}>{c.hostname ?? c.ip}</Link>
+                  Device <Link to={`/devices/${c.device_uuid}/web`}>{c.ip}</Link>{c.hostname && <span className="muted"> ({c.hostname})</span>}
                   <span className="muted"> · all pages and capture history</span>
                 </p>
               </>

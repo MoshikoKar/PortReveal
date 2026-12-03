@@ -2,16 +2,17 @@ import { useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { WebCaptureDialog } from '../components/WebCaptureDialog';
 import { RtspLivePlayer, liveStreamUrl } from '../components/RtspLivePlayer';
-import { HttpBadge, KIND_LABELS, Lightbox, PageFlags, ShotTile, elsewhereText, endpointUrl, isRtspPage, isUsefulShot, liveUrl, pathOf, shotNote } from '../components/WebShots';
+import { CopyNameUrl, HttpBadge, KIND_LABELS, Lightbox, PageFlags, ShotTile, elsewhereText, endpointUrl, isRtspPage, isUsefulShot, liveUrl, pathOf, shotNote } from '../components/WebShots';
 import { Card, DeviceStatusBadge, ErrorBox, Kpi, Loading } from '../components/ui';
 import { useApp } from '../context';
-import type { DeviceDetail, DeviceWebInterfaces, WebPage } from '../types';
+import type { DeviceDetail, DeviceWebInterfaces, WebPage, WebRecapture } from '../types';
 import { fmtTime, relTime, useApi } from '../util';
 
 interface Endpoint {
   key: string;
   port: number;
   base: string;
+  vhost: string | null;
   pages: WebPage[];   // real pages, shown as tiles
   errors: WebPage[];  // error responses, listed compactly
   server: string | null;
@@ -24,11 +25,12 @@ function groupEndpoints(pages: WebPage[]): Endpoint[] {
     const key = `${p.scheme}:${p.port}`;
     let ep = map.get(key);
     if (!ep) {
-      ep = { key, port: p.port, base: endpointUrl(p), pages: [], errors: [], server: null, tlsUnverified: false };
+      ep = { key, port: p.port, base: endpointUrl(p), vhost: null, pages: [], errors: [], server: null, tlsUnverified: false };
       map.set(key, ep);
     }
     (p.error_reason ? ep.errors : ep.pages).push(p);
     ep.server ??= p.server_header;
+    ep.vhost ??= p.virtual_host ?? null;
     ep.tlsUnverified ||= p.tls_verified === false;
   }
   const kindOrder = { home: 0, login: 1, register: 2, stream: 0, other: 3 } as const;
@@ -37,6 +39,19 @@ function groupEndpoints(pages: WebPage[]): Endpoint[] {
   // Endpoints with screenshots first, then ones with real pages, then error-only endpoints
   const score = (ep: Endpoint) => (ep.pages.some(isUsefulShot) ? 0 : ep.pages.length ? 1 : 2);
   return eps.sort((a, b) => score(a) - score(b) || a.port - b.port);
+}
+
+/** Banner text for pages captured through a host name: where their re-capture by IP stands. */
+function recaptureText(r: WebRecapture | null | undefined, ip: string | undefined): string {
+  const job = r?.capture_id ? ` (capture #${r.capture_id})` : '';
+  switch (r?.state) {
+    case 'pending': return `Re-capture by IP ${ip ?? ''} is queued${job}.`;
+    case 'running': return `Re-capture by IP ${ip ?? ''} is running${job}.`;
+    case 'failed': return `Re-capture by IP failed${job}${r.reason ? `: ${r.reason}` : ''}.`;
+    case 'done': return `Re-capture by IP finished${job} but did not replace these pages${r.reason ? `: ${r.reason}` : ''}.`;
+    case 'not_queued': return `Re-capture by IP is not queued${r.reason ? `: ${r.reason}` : ''}.`;
+    default: return 'Re-capture by IP is pending.';
+  }
 }
 
 export default function WebPreview() {
@@ -57,7 +72,9 @@ export default function WebPreview() {
 
   const d = dev.data;
   const run = web.data?.captures.find((c) => c.id === web.data?.capture_id);
-  const name = d ? d.hostname ?? d.current_ip : '…';
+  // IP first everywhere: a host name repeats across sites and may resolve to another server
+  const name = d ? d.current_ip : '…';
+  const names = d ? [d.hostname, d.dns_name].filter((n, i, all): n is string => !!n && all.indexOf(n) === i) : [];
   const realPages = endpoints.reduce((n, ep) => n + ep.pages.length, 0);
   // Only count errors on ports that have no usable page (failed probes next to a live app are hidden).
   const errorCount = endpoints.reduce((n, ep) => n + (ep.pages.length ? 0 : ep.errors.length), 0);
@@ -79,7 +96,7 @@ export default function WebPreview() {
             <span className="page-title-ellipsis" title={name}>{name}</span>
             {d && <DeviceStatusBadge status={d.status} />}
           </h1>
-          <p className="mono page-head-meta">{d?.current_ip}{d?.hostname && d.dns_name && d.dns_name !== d.hostname && ` · ${d.dns_name}`}</p>
+          {names.length > 0 && <p className="mono page-head-meta" title="Host names (labels only)">{names.join(' · ')}</p>}
         </div>
         <div className="row wrap gap-2 page-head-actions">
           {web.data && web.data.captures.length > 0 && (
@@ -115,10 +132,10 @@ export default function WebPreview() {
           )}
 
           {byName && (
-            <div className="alert">
-              Some of these pages were captured through the host name, before captures were pinned to the device IP ({d?.current_ip}).
-              The name may resolve to another server, so they can show that server&apos;s content. A re-capture by IP is queued automatically
-              {isAdmin && d ? <> - or <button className="btn sm" onClick={() => setRecapture(true)}>capture again</button> now</> : null}.
+            <div className="alert" data-recapture={web.data?.recapture?.state ?? 'pending'}>
+              Pages marked <strong>pending recapture</strong> were captured through the host name, before captures were pinned to the device IP ({d?.current_ip}).
+              The name may resolve to another server, so they can show that server&apos;s content. {recaptureText(web.data?.recapture, d?.current_ip)}
+              {isAdmin && d ? <> <button className="btn sm" onClick={() => setRecapture(true)}>Capture again now</button></> : null}
             </div>
           )}
           {elsewhere && (
@@ -154,11 +171,17 @@ export default function WebPreview() {
                   <div className="row wrap" style={{ gap: 8 }}>
                     <h2 className="mono">{ep.base.replace(/\/$/, '')}</h2>
                     {isRtsp && <span className="badge accent">RTSP</span>}
+                    {ep.vhost && <span className="badge outline" title={`Virtual host: sent as Host header / TLS SNI to ${d?.current_ip ?? 'the device IP'}`}>{ep.vhost}</span>}
                     {ep.server && <span className="badge outline" title="Server header">{ep.server}</span>}
                     {ep.tlsUnverified && <span className="badge outline">TLS unverified</span>}
                   </div>
                 }
-                actions={isRtsp ? undefined : <a className="btn sm" href={openLive} target="_blank" rel="noreferrer">Open live ↗</a>}
+                actions={isRtsp ? undefined : (
+                  <span className="row" style={{ gap: 6 }}>
+                    <a className="btn sm" href={openLive} target="_blank" rel="noreferrer">Open live ↗</a>
+                    {livePage && <CopyNameUrl p={livePage} />}
+                  </span>
+                )}
               >
                 {isRtsp && rtspPage && (
                   <div className="card-body">
@@ -183,7 +206,7 @@ export default function WebPreview() {
                     {ep.errors.map((p) => (
                       <div key={p.id} className="error-row">
                         <HttpBadge status={p.http_status} rtsp={isRtspPage(p)} />
-                        <span className="mono small">{isRtspPage(p) ? p.url : pathOf(p.url)}</span>
+                        <span className="mono small">{isRtspPage(p) ? liveUrl(p) : pathOf(p.url)}</span>
                         <span className="small">{p.title ?? shotNote(p)}</span>
                         <span className="muted small">{KIND_LABELS[p.kind]} probe</span>
                         <PageFlags p={p} />
@@ -202,7 +225,7 @@ export default function WebPreview() {
       )}
       {recapture && d && (
         <WebCaptureDialog
-          preset={{ device_uuids: [d.uuid], deviceLabel: `${name} (${d.current_ip})`, lockTargets: true }}
+          preset={{ device_uuids: [d.uuid], deviceLabel: d.hostname ? `${d.current_ip} (${d.hostname})` : d.current_ip, lockTargets: true }}
           onClose={() => setRecapture(false)}
           onStarted={() => { setSearchParams({}); web.reload(); }}
         />

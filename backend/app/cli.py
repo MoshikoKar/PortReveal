@@ -77,9 +77,10 @@ def cmd_scan(args) -> int:
     _boot()
     from .core.manager import create_scan
     from .core.runner import run_scan
+    from .core.scope import parse_ip_targets
     from .db import session_scope
     from .models import Network, Scan
-    from .netutils import AddressSet
+    from .netutils import TargetError
 
     with session_scope() as db:
         if args.network:
@@ -94,8 +95,12 @@ def cmd_scan(args) -> int:
                 return 1
             scan = create_scan(db, args.type, network=net, requested_by="cli")
         elif args.targets:
-            scan = create_scan(db, args.type, targets=AddressSet.from_specs(args.targets, allow_hostname=True),
-                               requested_by="cli")
+            try:
+                targets = parse_ip_targets(args.targets)  # a host name is refused, never resolved
+            except TargetError as exc:
+                print(exc)
+                return 1
+            scan = create_scan(db, args.type, targets=targets, requested_by="cli")
         else:
             print("give --network or --targets")
             return 1

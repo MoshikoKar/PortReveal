@@ -4,7 +4,7 @@ import { SEVERITY_BADGE, SEVERITY_ORDER, openPortsText, vulnsHref, webPreviewHre
 import type { Subdomain, SubdomainDetail, WebPage } from '../types';
 import { fmtTime, relTime } from '../util';
 import { Card, Empty, RiskBadge, ScoreBadge } from './ui';
-import { ShotTile, isUsefulShot } from './WebShots';
+import { ShotTile, isUsefulShot, liveUrl } from './WebShots';
 
 const UNSCORED_TIP = 'Not scored: no inventory device on this name\'s addresses yet (or not risk-scored)';
 
@@ -157,7 +157,7 @@ export function SubdomainWebCard({ pages, onOpen, captureAction }: {
                 {pages.map((p) => (
                   <tr key={p.id}>
                     <td className="sd-web-url mono small">
-                      <span className="cell-ellipsis" title={p.url}>{p.device_uuid ? <Link to={`/devices/${p.device_uuid}/web`}>{p.url}</Link> : p.url}</span>
+                      <span className="cell-ellipsis" title={liveUrl(p)}>{p.device_uuid ? <Link to={`/devices/${p.device_uuid}/web`}>{liveUrl(p)}</Link> : liveUrl(p)}</span>
                     </td>
                     <td className="domain-col-fluid small"><span className="cell-ellipsis" title={p.title ?? undefined}>{p.title ?? '-'}</span></td>
                     <td className="small">{p.http_status ?? '-'}</td>

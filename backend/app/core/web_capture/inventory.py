@@ -115,6 +115,7 @@ class WebEndpoint:
     hostname: str | None
     dns_name: str | None
     scheme: str
+    network_id: int | None = None  # the device's network: its ranges decide whether it is in scope
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -188,6 +189,7 @@ def find_web_endpoints(db: Session, ips: set[str], *, max_endpoints: int,
                     hostname=dev.hostname,
                     dns_name=dev.dns_name,
                     scheme=scheme,
+                    network_id=dev.network_id,
                 )
             )
         if not host_eps:

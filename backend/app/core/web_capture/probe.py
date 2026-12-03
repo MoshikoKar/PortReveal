@@ -84,8 +84,8 @@ def probe_url(
     """GET a URL of the pinned device, following redirects only while they stay on it. Never POSTs.
 
     Every hop connects to the device IP; a host name in the URL is only sent as Host header and TLS
-    SNI. Stored URLs use the IP. A redirect to any other server (another IP, or a name that does not
-    resolve to this device only) is recorded as ``redirect_target`` and never requested.
+    SNI. Stored URLs use the IP. A redirect to any other server (another IP, or any name that is not
+    one of the device's own) is recorded as ``redirect_target`` and never requested.
     """
     result = ProbeResult(url=pin.connect(url)[0], tls_verified=True if (url.startswith("https") and verify_tls) else (
         False if url.startswith("https") else None

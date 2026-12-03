@@ -362,8 +362,13 @@ export interface WebPage {
   ip: string;
   port: number;
   scheme: string;
+  /** scheme://ip[:port]/ built by the server from IP, port and scheme: the page's address everywhere. */
+  endpoint_url: string;
+  /** Name sent as Host header / TLS SNI (connection is always the IP). A secondary label only. */
+  virtual_host?: string | null;
   host_used: string;
   kind: WebPageKind;
+  /** On the device IP (the server rewrites older name-based rows). */
   url: string;
   final_url: string | null;
   redirect_target: string | null;
@@ -381,7 +386,7 @@ export interface WebPage {
   auth_scheme?: string | null;
   /** Device names whose DNS answer is another address: { name: [addresses] }. Informational only. */
   name_elsewhere?: Record<string, string[]> | null;
-  /** Captured through a host name before captures were pinned to the device IP: may show another server. */
+  /** Captured through a host name before captures were pinned to the device IP: pending recapture by IP. */
   captured_by_name?: boolean;
   captured_at: string;
   /** True for RTSP/RTSPS pages that can be watched live via the MJPEG proxy. */
@@ -404,13 +409,24 @@ export interface DeviceWebInterfaces {
   capture_id: number | null;
   captures: WebCaptureRun[];
   pages: WebPage[];
+  /** Re-capture by IP of pages captured through a host name; null when no page needs it. */
+  recapture?: WebRecapture | null;
+}
+
+export interface WebRecapture {
+  state: 'pending' | 'running' | 'failed' | 'done' | 'not_queued';
+  capture_id: number | null;
+  reason: string | null;
 }
 
 /** A device with captured pages, summarised from its latest capture. */
 export interface WebHost {
-  device_uuid: string;
-  hostname: string | null;
   ip: string;
+  /** Address of the host's best page (scheme://ip[:port]/). */
+  endpoint_url: string;
+  device_uuid: string;
+  /** Label only: names repeat across sites and may resolve elsewhere. */
+  hostname: string | null;
   device_status: DeviceStatus;
   capture_id: number;
   captured_at: string;
@@ -438,6 +454,7 @@ export interface WebHostPage {
 export interface WebService {
   scheme: string;
   port: number;
+  endpoint_url: string;
   /** Every port that lands on this page (e.g. 80 redirecting to 443). */
   ports: number[];
   page_count: number;
@@ -451,12 +468,14 @@ export interface WebService {
  */
 export interface WebPreviewCard {
   key: string;
-  device_uuid: string;
-  hostname: string | null;
   ip: string;
+  device_uuid: string;
+  /** Label only: names repeat across sites and may resolve elsewhere. */
+  hostname: string | null;
   status: 'ok' | 'no_preview' | 'error';
   scheme: string;
   port: number;
+  endpoint_url: string;
   ports: number[];
   page_count: number;
   has_login: boolean;
