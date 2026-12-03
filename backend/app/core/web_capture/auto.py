@@ -15,6 +15,7 @@ from ...models import (
     SCAN_STANDARD,
     SCREENSHOT_CAPTURED,
     WEB_CAPTURE_QUEUED,
+    Device,
     DevicePort,
     Event,
     PortHttp,
@@ -34,6 +35,7 @@ from .inventory_sync import _http_claims_hypervisor, _product_conflicts_hypervis
 log = logging.getLogger(__name__)
 
 AUTO_REQUESTED_BY = "auto-scan"
+NAME_RECAPTURE_BY = "recapture-by-ip"
 ALL_ENDPOINTS = 1_000_000
 
 
@@ -90,7 +92,8 @@ def _candidate_ips(db: Session, scan: Scan, cfg: WebCaptureSettings, *, baseline
             interesting.add(e.ip)
 
     # Stale captures: the newest page of an endpoint was taken with another scheme (the port was
-    # re-identified, e.g. rtsp -> http) or claims a screenshot whose file is gone. Without this
+    # re-identified, e.g. rtsp -> http), through a host name instead of the device IP (it may
+    # show another server), or claims a screenshot whose file is gone. Without this
     # such hosts keep a dead tile forever, since "unchanged" hosts are never captured again.
     latest_ids = select(func.max(WebPage.id)).where(
         WebPage.device_port_id.in_([e.device_port_id for e in endpoints])
@@ -100,7 +103,7 @@ def _candidate_ips(db: Session, scan: Scan, cfg: WebCaptureSettings, *, baseline
         page = latest.get(e.device_port_id)
         if page is None:
             continue
-        if page.scheme != e.scheme or (page.capture_error or "").startswith(UNAVAILABLE_PREFIX) or (
+        if page.scheme != e.scheme or page.captured_by_name or (page.capture_error or "").startswith(UNAVAILABLE_PREFIX) or (
             page.screenshot_status == SCREENSHOT_CAPTURED and page.screenshot_relpath
             and resolve_screenshot(page.screenshot_relpath) is None
         ):
@@ -178,4 +181,43 @@ def maybe_enqueue_auto_web_capture(db: Session, scan: Scan, *, baseline_created:
         db.flush()
         first_id = first_id or job.id
         log.info("auto web capture %s queued after scan %s for %d host(s)", job.id, scan.id, len(chunk))
+    return first_id
+
+
+def queue_name_recapture(db: Session) -> int | None:
+    """Queue a capture by IP for devices whose newest page of an open port was captured through a
+    host name (before captures were pinned to the device IP). Those pages stay, flagged, until
+    the new capture replaces them. Idempotent: nothing is queued while such a job is waiting, and
+    a device drops out once its newest pages were taken by IP."""
+    cfg = get_section(db, WebCaptureSettings)
+    if not cfg.enabled:
+        return None
+    if db.scalar(select(WebCapture.id).where(WebCapture.status == WEB_CAPTURE_QUEUED,
+                                             WebCapture.requested_by == NAME_RECAPTURE_BY).limit(1)):
+        return None
+    latest_ids = select(func.max(WebPage.id)).where(WebPage.device_port_id.is_not(None))         .group_by(WebPage.device_port_id)
+    ips = sorted({
+        ip for (ip,) in db.execute(
+            select(Device.current_ip)
+            .join(WebPage, WebPage.device_id == Device.id)
+            .join(DevicePort, DevicePort.id == WebPage.device_port_id)
+            .where(WebPage.id.in_(latest_ids), WebPage.captured_by_name.is_(True), DevicePort.is_open.is_(True))
+        ).all() if ip
+    }, key=ip_sort_key)
+    if not ips:
+        return None
+    mock = scanner_status().effective_mode == "mock" or cfg.force_mock
+    first_id = None
+    for start in range(0, len(ips), cfg.max_addresses):
+        chunk = ips[start:start + cfg.max_addresses]
+        job = WebCapture(
+            status=WEB_CAPTURE_QUEUED, targets=",".join(chunk), target_count=len(chunk),
+            requested_by=NAME_RECAPTURE_BY, mock_mode=mock,
+            notes="Re-capture by device IP: earlier pages were captured through a host name "
+                  "and may show another server.",
+        )
+        db.add(job)
+        db.flush()
+        first_id = first_id or job.id
+    log.info("queued re-capture by IP for %d host(s) captured through a host name", len(ips))
     return first_id

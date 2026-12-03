@@ -25,6 +25,7 @@ from ..core.web_capture.rtsp import (
     release_live_slot,
 )
 from ..core.web_capture.runner import CaptureContext
+from ..core.web_capture.target import replace_host
 from ..core.web_storage import resolve_screenshot, resolve_thumbnail
 from ..db import get_db
 from ..models import (
@@ -105,6 +106,8 @@ def web_page_out(p: WebPage) -> dict:
         "error_reason": _error_reason(p),
         "capture_error": p.capture_error,
         "auth_scheme": p.auth_scheme,
+        "name_elsewhere": p.name_elsewhere,
+        "captured_by_name": bool(p.captured_by_name),
         "captured_at": p.captured_at,
         "can_live": _is_rtsp_page(p),
     }
@@ -476,6 +479,7 @@ def live_rtsp_stream(page_id: int, db: Session = Depends(get_db), user: User = D
     url = page.final_url or page.url
     if not url or not url.lower().startswith(("rtsp://", "rtsps://")):
         raise HTTPException(404, "No RTSP URL for this page")
+    url = replace_host(url, page.ip)  # older pages may name a host: always stream from the device IP
     ok, reason = looks_like_rtsp(url)
     if not ok:
         raise HTTPException(502, reason)
@@ -535,7 +539,7 @@ def live_rtsp_by_port(
     )
     url = None
     if prior and (prior.final_url or prior.url):
-        url = prior.final_url or prior.url
+        url = replace_host(prior.final_url or prior.url, dev.current_ip)
         ok, reason = looks_like_rtsp(url)
         if not ok:
             url = None
@@ -548,8 +552,7 @@ def live_rtsp_by_port(
 
     if url is None:
         scheme = "rtsps" if (dport.service or "").lower().find("ssl") >= 0 else "rtsp"
-        hosts = [h for h in (dev.dns_name, dev.hostname, dev.current_ip) if h]
-        found = probe_rtsp(scheme, hosts or [dev.current_ip], port, timeout=10.0)
+        found = probe_rtsp(scheme, [dev.current_ip], port, timeout=10.0)
         if found is None:
             raise HTTPException(502, prior_reason or "Could not open any RTSP path on this port")
         url = found.url

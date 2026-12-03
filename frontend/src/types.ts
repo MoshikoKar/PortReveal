@@ -379,6 +379,10 @@ export interface WebPage {
   error_reason: string | null;
   capture_error: string | null;
   auth_scheme?: string | null;
+  /** Device names whose DNS answer is another address: { name: [addresses] }. Informational only. */
+  name_elsewhere?: Record<string, string[]> | null;
+  /** Captured through a host name before captures were pinned to the device IP: may show another server. */
+  captured_by_name?: boolean;
   captured_at: string;
   /** True for RTSP/RTSPS pages that can be watched live via the MJPEG proxy. */
   can_live?: boolean;

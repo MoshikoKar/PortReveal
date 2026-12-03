@@ -384,10 +384,6 @@ def is_same_target(from_url: str, to_url: str, allowed_hosts: set[str], allowed_
     return False
 
 
-def redirect_is_external(from_url: str, to_url: str, allowed_hosts: set[str], allowed_ips: set[str]) -> bool:
-    return not is_same_target(from_url, to_url, allowed_hosts, allowed_ips)
-
-
 def candidate_paths_for_endpoint(base: str, html: str | None, allowed_hosts: set[str],
                                  allowed_ips: set[str], max_candidates: int,
                                  discovery: int = 0,

@@ -10,6 +10,7 @@ from io import BytesIO
 from urllib.parse import urljoin, urlsplit
 
 from .classify import BLANK_PAGE_REASON, auth_challenge_scheme, unusable_page_reason
+from .target import DevicePin, build_url, url_host
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +18,9 @@ VIEWPORT = {"width": 1280, "height": 720}
 # A page must stay put (no main-frame navigation) this long before it is captured, so a JS
 # redirect that fires shortly after load is followed instead of photographing the stub page.
 QUIET_MS = 1200
+OFF_DEVICE_ERROR = "redirect outside target"
+# Host names safe to hand to Chromium's --host-resolver-rules (inventory names are not validated).
+_RULE_NAME_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_.-]{0,252})$")
 NETWORK_IDLE_MS = 4000
 META_REFRESH_RE = re.compile(r"^\s*\d*(?:\.\d+)?\s*[;,]?\s*(?:url\s*=\s*)?['\"]?([^'\"]*)", re.I)
 
@@ -65,6 +69,8 @@ class ScreenshotResult:
     # HTTP auth challenge seen while loading (page itself, or the API calls of a single-page app
     # such as WildFly's HAL console, which loads with 200 and then gets 401 from /management).
     auth_scheme: str | None = None
+    # A main-frame navigation to another server that was blocked (the page leaves the device).
+    left_device: str | None = None
 
 
 def playwright_available() -> bool:
@@ -172,17 +178,28 @@ def _settle(page, navs: list[int], budget_ms: int, cancel_check: Callable[[], bo
         page.wait_for_timeout(300)  # still blank: give a late render / redirect more time
 
 
+def resolver_rules(pin: DevicePin) -> str | None:
+    """Chromium ``--host-resolver-rules`` mapping each of the device's names to its IP, so even
+    connections the route handler never sees (WebSockets) cannot follow DNS to another server."""
+    names = [n for n in pin.names if _RULE_NAME_RE.match(n)]
+    return ", ".join(f"MAP {n} {url_host(pin.ip)}" for n in names) or None
+
+
 def take_screenshot(
     url: str,
     *,
+    pin: DevicePin,
     timeout_ms: int,
-    allowed_hosts: set[str],
-    allowed_ips: set[str],
+    vhost: str | None = None,
     settle_ms: int = 8000,
     cancel_check: Callable[[], bool] | None = None,
-    follow: Callable[[str], bool] | None = None,
 ) -> ScreenshotResult:
     """Load URL passively and capture a viewport image. Soft-fails if browser missing.
+
+    The browser only ever connects to ``pin.ip``. With ``vhost`` (one of the device's names) the
+    page is opened under that name, so virtual-host routing, cookies and relative links work, but
+    each request to it is sent to the device IP with that name as Host header. A navigation to
+    any other server is blocked and reported as ``left_device``; ``final_url`` uses the IP.
 
     After the first load the page gets up to ``settle_ms`` to finish rendering and to follow
     late (JS / meta refresh) redirects. A page that still shows nothing is skipped as blank.
@@ -197,12 +214,20 @@ def take_screenshot(
     if cancel_check and cancel_check():
         return ScreenshotResult(status="skipped", error="cancelled")
 
-    from .classify import is_same_target
+    start_url = url
+    if vhost:
+        u = urlsplit(url)
+        start_url = build_url(u.scheme, vhost, u.port or (443 if u.scheme == "https" else 80),
+                              u.path + (f"?{u.query}" if u.query else ""))
+    args = ["--disable-gpu", "--no-sandbox"]
+    rules = resolver_rules(pin)
+    if rules:
+        args.append(f"--host-resolver-rules={rules}")
 
     try:
         with sync_playwright() as p:
             try:
-                browser = p.chromium.launch(headless=True, args=["--disable-gpu", "--no-sandbox"])
+                browser = p.chromium.launch(headless=True, args=args)
             except Exception:
                 return ScreenshotResult(status="skipped", error="Chromium unavailable")
             try:
@@ -219,17 +244,27 @@ def take_screenshot(
                 # IIS/appliance certs outright (e.g. ERR_SSL_KEY_USAGE_INCOMPATIBLE) - also when an
                 # http:// start redirects to https later. If the proxy cannot connect either,
                 # Chromium gets a direct try. Redirects are still issued back to the browser, so
-                # the same-target guard below still applies.
-                def _may_visit(target: str) -> bool:
-                    return is_same_target(url, target, allowed_hosts, allowed_ips) or bool(follow and follow(target))
+                # the device guard below still applies.
+                # A request to one of the device's names is sent to the device IP (Host header =
+                # the name): the API client resolves names by DNS, which may point elsewhere.
+                left: list[str] = []
 
                 def _route_handler(route):
                     req = route.request
                     if req.url.startswith("file:"):
                         return route.abort()
                     nav = req.is_navigation_request() and req.frame == page.main_frame
-                    if nav and not _may_visit(req.url):
+                    owned = pin.owns(req.url)
+                    if nav and not owned:
+                        left.append(req.url)
                         return route.abort()
+                    send_url, name = pin.connect(req.url) if owned else (req.url, None)
+                    if name:
+                        headers = {**req.headers, "host": pin.host_header(req.url) or name}
+                        try:
+                            return route.fulfill(response=route.fetch(url=send_url, headers=headers, max_redirects=0))
+                        except Exception:
+                            return route.abort()  # never let Chromium retry the name by DNS
                     if req.url.startswith("https:"):
                         try:
                             return route.fulfill(response=route.fetch(max_redirects=0 if nav else 20))
@@ -249,7 +284,7 @@ def take_screenshot(
                         return
                     try:
                         scheme = auth_challenge_scheme(resp.status, resp.headers)
-                        if scheme and _may_visit(resp.url):
+                        if scheme and pin.owns(resp.url):
                             auth.append(scheme)
                     except Exception:
                         pass
@@ -268,20 +303,25 @@ def take_screenshot(
                 page.on("requestfailed", _on_request_failed)
                 page.on("response", _on_response)
                 try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    page.goto(start_url, wait_until="domcontentloaded", timeout=timeout_ms)
                 except Exception:
                     pass
                 state = _settle(page, navs, settle_ms, cancel_check)
                 if cancel_check and cancel_check():
                     return ScreenshotResult(status="skipped", error="cancelled")
+                if left:
+                    # The page sends the browser to another server: that page is not this device.
+                    return ScreenshotResult(status="skipped", error=OFF_DEVICE_ERROR, left_device=left[0])
                 current = page.url or ""
                 if current.startswith("chrome-error:"):
-                    return ScreenshotResult(status="failed", error=_load_error(url, nav_failure))
+                    return ScreenshotResult(status="failed", error=_load_error(start_url, nav_failure))
                 try:
-                    if current and current != "about:blank" and not _may_visit(current):
-                        return ScreenshotResult(status="failed", error="redirect outside target")
+                    if current and current != "about:blank" and not pin.owns(current):
+                        return ScreenshotResult(status="failed", error=OFF_DEVICE_ERROR)
                 except Exception:
                     pass
+                if current and pin.owns(current):
+                    current = pin.connect(current)[0]  # stored URLs name the device IP
                 title = (state.get("title") or None) or None
                 body_text = (state.get("text") or None) or None
                 auth_scheme = auth[0] if auth else None

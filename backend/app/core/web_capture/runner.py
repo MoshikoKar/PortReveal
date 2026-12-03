@@ -46,13 +46,13 @@ from .classify import (
     looks_like_login_url,
     unusable_page_reason,
 )
-from .internal import InternalHosts
 from .inventory import find_web_endpoints
 from .mock import mock_probe_endpoint, mock_rtsp_endpoint, placeholder_image
 from .probe import EndpointProbe, probe_endpoint
 from .rdp import freerdp_available, grab_rdp_frame
 from .rtsp import ffmpeg_available, placeholder_rtsp_webp, probe_rtsp
 from .screenshot import playwright_available, take_screenshot
+from .target import DevicePin, Resolver, build_url, no_resolve, system_resolve
 from .vnc import grab_vnc_frame
 from .wordlist import discovery_paths
 
@@ -110,48 +110,69 @@ def _use_mock(cfg: WebCaptureSettings) -> bool:
 ProbeOutcome = tuple[EndpointProbe | None, str | None, bool]
 
 
+def _usable_probe(probe: EndpointProbe) -> bool:
+    """At least one page of this device that shows an application (not an error/default page)."""
+    return any(
+        pr.http_status is not None and not pr.external_redirect
+        and not unusable_page_reason(pr.http_status, pr.title, pr.html, pr.body_text, pr.auth_scheme)
+        for pr in probe.pages
+    )
+
+
 def _probe_http_endpoint(ep: dict, cfg: WebCaptureSettings, *, mock: bool, app_paths: list[str],
                          deadline: float, stop: Callable[[], bool],
-                         follow: Callable[[str], bool] | None = None) -> ProbeOutcome:
-    """Try each host candidate of one HTTP(S) endpoint. Runs on a worker thread: no DB access."""
+                         resolve: Resolver = system_resolve) -> ProbeOutcome:
+    """Probe one HTTP(S) endpoint at the device IP. Runs on a worker thread: no DB access.
+
+    The connection always goes to ``ep["ip"]``. The plain IP is tried first; when it shows no
+    usable page, the device's own names are tried as Host/SNI only (virtual-host devices) - the
+    connection stays on the IP whatever those names resolve to.
+    """
     if time.monotonic() > deadline:
         return None, None, True
-    allowed_ips = {ep["ip"]}
-    allowed_hosts = set(ep["hosts"]) | {ep["ip"]}
-    probe = None
-    last_err = None
-    for host in ep["hosts"]:
+    if mock:
         if stop():
             raise CaptureCancelled()
         try:
-            if mock:
-                probe = mock_probe_endpoint(ep["scheme"], host, ep["port"], ep["ip"])
-            else:
-                probe = probe_endpoint(
-                    ep["scheme"],
-                    host,
-                    ep["port"],
-                    allowed_hosts=allowed_hosts,
-                    allowed_ips=allowed_ips,
-                    timeout=cfg.http_timeout_seconds,
-                    max_bytes=cfg.max_response_bytes,
-                    max_candidates=cfg.max_candidate_probes,
-                    max_pages=cfg.max_pages_per_endpoint,
-                    max_discovery=cfg.max_discovery_paths,
-                    app_paths=app_paths,
-                    verify_tls=False,
-                    cancel_check=stop,
-                    follow=follow,
-                )
-            if probe.pages and any(p.http_status for p in probe.pages):
-                break
+            return mock_probe_endpoint(ep["scheme"], ep["ip"], ep["port"], ep["ip"]), None, False
+        except CaptureCancelled:
+            raise
+        except Exception as exc:
+            return None, str(exc) or exc.__class__.__name__, False
+    pin = DevicePin(ep["ip"], tuple(ep["names"]), resolve)
+    answered = None  # first probe that got any HTTP answer, kept when no attempt is usable
+    probe = None
+    last_err = None
+    for vhost in (None, *pin.names):
+        if stop():
+            raise CaptureCancelled()
+        try:
+            probe = probe_endpoint(
+                ep["scheme"],
+                pin,
+                ep["port"],
+                vhost=vhost,
+                timeout=cfg.http_timeout_seconds,
+                max_bytes=cfg.max_response_bytes,
+                max_candidates=cfg.max_candidate_probes,
+                max_pages=cfg.max_pages_per_endpoint,
+                max_discovery=cfg.max_discovery_paths,
+                app_paths=app_paths,
+                verify_tls=False,
+                cancel_check=stop,
+            )
         except CaptureCancelled:
             raise
         except Exception as exc:
             last_err = str(exc) or exc.__class__.__name__  # httpx timeouts often have no message
-            log.debug("probe %s:%s via %s failed: %s", ep["ip"], ep["port"], host, exc)
+            log.debug("probe %s:%s (Host %s) failed: %s", ep["ip"], ep["port"], vhost or ep["ip"], exc)
             probe = None
-    return probe, last_err, False
+            continue
+        if _usable_probe(probe):
+            return probe, last_err, False
+        if answered is None and any(p.http_status for p in probe.pages):
+            answered = probe
+    return answered or probe, last_err, False
 
 
 class _ProbePrefetcher:
@@ -260,7 +281,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                     "service": e.service,
                     "product": e.product,
                     "scheme": e.scheme,
-                    "hosts": e.host_candidates,
+                    "names": list(e.names),  # labels only (Host/SNI); never a connection target
                 }
                 for e in endpoints
             ]
@@ -270,7 +291,6 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                 endpoint_data = [e for e in endpoint_data if e["scheme"] not in ("rdp", "vnc")]
             capture_uuid = job_row.uuid
             mock = job_row.mock_mode
-            internal = InternalHosts.load(db, excl)
             discovery_app_paths = discovery_paths(db, cfg.discovery_wordlist_ids, cfg.discovery_builtin)
 
         _update(capture_id, endpoints_found=len(endpoint_data), stage="probing", progress=0.15)
@@ -309,14 +329,17 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
         # so e.g. http:80 redirecting to the https:443 page reuses that image instead of reloading it
         shot_cache: dict[tuple[str, str], tuple[str, str | None, str | None, str | None]] = {}
         total = len(endpoint_data)
+        # Mock captures never touch DNS; real ones only resolve names to check where they point.
+        resolve = no_resolve if mock else system_resolve
         prefetch = _ProbePrefetcher(
             endpoint_data,
             cfg.http_concurrency,
             lambda ep, stop: _probe_http_endpoint(ep, cfg, mock=mock, app_paths=discovery_app_paths,
-                                                  deadline=deadline, stop=stop, follow=internal.allows),
+                                                  deadline=deadline, stop=stop, resolve=resolve),
             cancelled=lambda: ctx.cancelled,
         )
         started_ips: set[str] = set()
+        elsewhere_by_ip: dict[str, dict[str, list[str]] | None] = {}
         for idx, ep in enumerate(endpoint_data):
             new_host = ep["ip"] not in started_ips
             out_of_time = time.monotonic() > deadline
@@ -331,14 +354,22 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
             started_ips.add(ep["ip"])
             handled += 1
             ctx.check()
+            if ep["ip"] not in elsewhere_by_ip:
+                # Informational: the device's name points at another address. That address is never
+                # captured or scanned; this device is captured at its own IP regardless.
+                elsewhere = DevicePin(ep["ip"], tuple(ep["names"]), resolve).elsewhere() or None
+                elsewhere_by_ip[ep["ip"]] = elsewhere
+                for name, addrs in (elsewhere or {}).items():
+                    notes.append(f"{ep['ip']}: name {name} resolves to {', '.join(addrs)}, not to this device; "
+                                 "captured by IP only.")
+            ep["elsewhere"] = elsewhere_by_ip[ep["ip"]]
             _update(
                 capture_id,
                 stage=f"probing {ep['ip']}:{ep['port']}",
                 progress=0.15 + 0.7 * (idx / max(total, 1)),
             )
 
-            allowed_ips = {ep["ip"]}
-            allowed_hosts = set(ep["hosts"]) | {ep["ip"]}
+            pin = DevicePin(ep["ip"], tuple(ep["names"]), resolve)
 
             # --- RTSP / RTSPS: frame grab (and later live MJPEG via API) -----------------
             if ep["scheme"] in ("rtsp", "rtsps"):
@@ -389,12 +420,12 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                 # Keep the endpoint in the gallery as unavailable (reason in capture_error) rather than
                 # dropping it: a slow or broken site never blocks the job, and stays visible.
                 with session_scope() as db:
-                    host = ep["hosts"][0] if ep["hosts"] else ep["ip"]
                     db.add(WebPage(
                         capture_id=capture_id, device_id=ep["device_id"], device_port_id=ep["device_port_id"],
-                        ip=ep["ip"], port=ep["port"], scheme=ep["scheme"], host_used=host, kind=WEB_PAGE_HOME,
-                        url=f"{ep['scheme']}://{host}:{ep['port']}/", http_status=None,
+                        ip=ep["ip"], port=ep["port"], scheme=ep["scheme"], host_used=ep["ip"], kind=WEB_PAGE_HOME,
+                        url=build_url(ep["scheme"], ep["ip"], ep["port"]), http_status=None,
                         screenshot_status=SCREENSHOT_SKIPPED, capture_error=(UNAVAILABLE_PREFIX + reason)[:500],
+                        name_elsewhere=ep["elsewhere"],
                     ))
                 pages_done += 1
                 continue
@@ -444,7 +475,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                         ip=ep["ip"],
                         port=ep["port"],
                         scheme=probe.scheme,
-                        host_used=probe.host_used,
+                        host_used=pr.vhost or probe.host_used,
                         kind=pr.kind,
                         url=pr.url,
                         final_url=pr.final_url,
@@ -459,6 +490,7 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                         screenshot_relpath=shot_path,
                         capture_error=shot_err,
                         auth_scheme=pr.auth_scheme,
+                        name_elsewhere=ep["elsewhere"],
                     )
                     db.add(row)
                     pages_done += 1
@@ -493,11 +525,10 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                         if page is None:
                             continue
                         target_url = page.final_url or page.url
+                        vhost = page.host_used if page.host_used != ep["ip"] else None
                         page_uuid = page.uuid
                         cap_uuid = capture_uuid
-                        hosts = allowed_hosts
-                        aips = allowed_ips
-                    cache_key = (ep["ip"], target_url.rstrip("/"))
+                    cache_key = (ep["ip"], target_url.rstrip("/"), vhost)
                     cached = shot_cache.get(cache_key)
                     if cached is not None:
                         with session_scope() as db:
@@ -509,17 +540,20 @@ def run_web_capture(capture_id: int, ctx: CaptureContext) -> str:
                         continue
                     result = take_screenshot(
                         target_url,
+                        pin=pin,
+                        vhost=vhost,
                         timeout_ms=int(cfg.browser_timeout_seconds * 1000),
-                        allowed_hosts=hosts,
-                        allowed_ips=aips,
                         settle_ms=int(cfg.page_settle_seconds * 1000),
                         cancel_check=lambda: ctx.cancelled,
-                        follow=internal.allows,
                     )
                     with session_scope() as db:
                         page = db.get(WebPage, page_id_info.id)
                         if page is None:
                             continue
+                        if result.left_device:
+                            # Sent on to another server: recorded as information, never captured here
+                            page.redirect_target = result.left_device
+                            page.external_redirect = True
                         _mark_auth(page, result.auth_scheme)
                         _mark_landing(page, result.final_url, result.title)
                         if result.status == "captured" and result.data:
@@ -635,7 +669,7 @@ def _capture_rtsp_endpoint(
 ) -> tuple[int, int, int, bool]:
     """Probe one RTSP endpoint, persist a stream page, optionally store a still frame."""
     scheme = ep["scheme"] if ep["scheme"] in ("rtsp", "rtsps") else "rtsp"
-    host = ep["hosts"][0]
+    host = ep["ip"]  # RTSP has no Host header: the device IP is the only target
     url = f"{scheme}://{host}:{ep['port']}/" if ep["port"] != 554 else f"{scheme}://{host}/"
     shot_status = SCREENSHOT_SKIPPED
     shot_path = None
@@ -670,7 +704,7 @@ def _capture_rtsp_endpoint(
     else:
         found = probe_rtsp(
             scheme,
-            ep["hosts"],
+            [ep["ip"]],
             ep["port"],
             timeout=max(timeout, 8.0),
             cancel_check=lambda: ctx.cancelled,
@@ -734,6 +768,7 @@ def _capture_rtsp_endpoint(
                 capture_error=shot_err,
                 phash=phash_val,
                 ocr_text=ocr_val,
+                name_elsewhere=ep["elsewhere"],
             )
         )
         pages_done += 1
@@ -756,7 +791,7 @@ def _capture_remote_desktop(
 ) -> tuple[int, int, int, bool]:
     """Capture an open RDP or VNC service (empty credentials only)."""
     scheme = ep["scheme"]
-    host = ep["hosts"][0]
+    host = ep["ip"]
     url = f"{scheme}://{host}:{ep['port']}"
     page_uuid = new_uuid()
     title = "RDP desktop" if scheme == "rdp" else "VNC desktop"
@@ -824,7 +859,7 @@ def _capture_remote_desktop(
             redirect_target=None, external_redirect=False, http_status=None, title=title,
             content_type=f"application/{scheme}", server_header=ep.get("service") or scheme,
             tls_verified=None, screenshot_status=shot_status, screenshot_relpath=shot_path,
-            capture_error=shot_err, phash=phash_val, ocr_text=ocr_val,
+            capture_error=shot_err, phash=phash_val, ocr_text=ocr_val, name_elsewhere=ep["elsewhere"],
         ))
         pages_done += 1
     return pages_done, screenshots_done, shot_budget, had_failures

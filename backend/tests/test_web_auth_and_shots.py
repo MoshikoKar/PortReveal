@@ -10,6 +10,7 @@ from app.api.web_captures import web_page_out
 from app.core.web_capture.classify import auth_challenge_scheme, unusable_page_reason
 from app.core.web_capture.inventory import find_web_endpoints, guess_scheme
 from app.core.web_capture.probe import classify_probe, probe_url
+from app.core.web_capture.target import DevicePin, no_resolve
 from app.core.web_storage import resolve_screenshot
 from app.main import app
 from app.models import WEB_CAPTURE_COMPLETED, WEB_PAGE_HOME, WEB_PAGE_LOGIN, Device, WebCapture, WebPage
@@ -44,7 +45,7 @@ def test_probe_records_auth_scheme_and_classifies_login():
                               text="<html><title>401 Unauthorized</title>Authorization required!</html>")
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-        pr = probe_url(http, "http://192.0.2.5/", allowed_hosts={"192.0.2.5"}, allowed_ips={"192.0.2.5"},
+        pr = probe_url(http, "http://192.0.2.5/", pin=DevicePin("192.0.2.5", resolve=no_resolve),
                        max_bytes=10_000, verify_tls=False)
     assert (pr.http_status, pr.auth_scheme) == (401, "Basic")
     assert classify_probe(pr, WEB_PAGE_HOME) == WEB_PAGE_LOGIN

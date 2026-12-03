@@ -29,7 +29,7 @@ function DesktopCard({ h, s, index }: RemoteCard) {
           <HttpBadge status={null} desktop={isDesktopPage(p) ? scheme : scheme || 'remote'} />
         </div>
         <div className="mono small muted shot-title" title={endpointUrl(p)}>
-          {h.hostname && p.host_used !== h.ip ? `${h.ip} · ` : ''}{endpointUrl(p)}
+          {endpointUrl(p)}
         </div>
         <div className="small shot-title" title={p.title ?? undefined}>{p.title ?? <span className="muted">Untitled</span>}</div>
         <div>{s.ports.map((port) => <span className="chip" key={port}>{port}</span>)}</div>

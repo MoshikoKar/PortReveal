@@ -73,11 +73,25 @@ function hostOf(url: string | null): string | null {
   }
 }
 
-/** The address a person would open for this endpoint (browser, RTSP, or RDP/VNC client). */
+/** The address a person would open for this endpoint (browser, RTSP, or RDP/VNC client).
+ *  Always the device IP: a host name may resolve to a different server. */
 export function endpointUrl(p: WebPage): string {
-  if (isRtspPage(p) || isDesktopPage(p)) return p.final_url || p.url;
+  if ((isRtspPage(p) || isDesktopPage(p)) && !p.captured_by_name) return p.final_url || p.url;
   const def = (p.scheme === 'https' && p.port === 443) || (p.scheme === 'http' && p.port === 80);
-  return `${p.scheme}://${p.host_used}${def ? '' : `:${p.port}`}/`;
+  const host = p.ip.includes(':') ? `[${p.ip}]` : p.ip;
+  return `${p.scheme}://${host}${def ? '' : `:${p.port}`}/`;
+}
+
+/** Where "Open live" goes: the page itself, or the device IP for pages captured through a name. */
+export function liveUrl(p: WebPage): string {
+  return p.captured_by_name ? endpointUrl(p) : (p.final_url || p.url);
+}
+
+/** "name -> addresses" lines for device names that resolve to another server. */
+export function elsewhereText(p: WebPage): string | null {
+  const e = p.name_elsewhere;
+  if (!e || !Object.keys(e).length) return null;
+  return Object.entries(e).map(([name, ips]) => `${name} resolves to ${ips.join(', ')}`).join('; ');
 }
 
 export function HttpBadge({ status, rtsp, desktop }: { status: number | null; rtsp?: boolean; desktop?: string }) {
@@ -106,7 +120,7 @@ export function shotNote(p: WebPage): string {
     if (p.screenshot_status === 'skipped') return p.capture_error ?? 'No RTSP frame';
     return p.capture_error ?? 'No RTSP frame';
   }
-  if (p.external_redirect) return `Redirects outside the target${hostOf(p.redirect_target) ? ` (${hostOf(p.redirect_target)})` : ''}`;
+  if (p.external_redirect) return `Redirects to another server${hostOf(p.redirect_target) ? ` (${hostOf(p.redirect_target)})` : ''} - not captured`;
   if (p.http_status != null && p.http_status >= 300 && p.http_status < 400) {
     const t = p.redirect_target ? hostOf(p.redirect_target) ?? pathOf(p.redirect_target) : null;
     return t ? `Redirects to ${t}` : 'Redirect';
@@ -131,7 +145,9 @@ export function shotNote(p: WebPage): string {
 export function PageFlags({ p }: { p: WebPage }) {
   return (
     <>
-      {p.external_redirect && <span className="badge medium" title={p.redirect_target ?? undefined}>external redirect</span>}
+      {p.captured_by_name && <span className="badge medium" title="Captured through a host name before captures were pinned to the device IP: this page may belong to another server. Capture again to refresh it by IP.">captured by name</span>}
+      {elsewhereText(p) && <span className="badge outline" title={`${elsewhereText(p)}, not to this device. Captured at the device IP only.`}>name resolves elsewhere</span>}
+      {p.external_redirect && <span className="badge medium" title={p.redirect_target ?? undefined}>leaves device</span>}
       {p.tls_verified === false && <span className="badge outline" title="Certificate was not verified">TLS unverified</span>}
       {p.auth_scheme && <span className="badge medium" title="The server asks for credentials (HTTP authentication challenge)">{p.auth_scheme} auth</span>}
     </>
@@ -239,7 +255,7 @@ export function Lightbox({ pages, index, onIndex, onClose, total, onEnd, side, f
   };
 
   if (!p) return null;
-  const live = p.final_url ?? p.url;
+  const live = liveUrl(p);
   const rtsp = isRtspPage(p);
   const title = pageTitle(p.title);
 
@@ -289,6 +305,8 @@ export function Lightbox({ pages, index, onIndex, onClose, total, onEnd, side, f
         {side?.(index)}
         <dl className="dl compact">
           <dt>Host</dt><dd className="mono">{p.ip}:{p.port}</dd>
+          {p.host_used !== p.ip && <><dt>Virtual host</dt><dd className="mono small">{p.host_used} <span className="muted">(sent as Host header to {p.ip})</span></dd></>}
+          {elsewhereText(p) && <><dt>Name</dt><dd className="small">{elsewhereText(p)} - not this device, never captured</dd></>}
           <dt>URL</dt><dd className="mono small">{p.url}</dd>
           {p.final_url && p.final_url !== p.url && <><dt>Landed on</dt><dd className="mono small">{p.final_url}</dd></>}
           {p.server_header && <><dt>Server</dt><dd>{p.server_header}</dd></>}

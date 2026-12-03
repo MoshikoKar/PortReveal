@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { WebCaptureDialog } from '../components/WebCaptureDialog';
 import { RtspLivePlayer, liveStreamUrl } from '../components/RtspLivePlayer';
-import { HttpBadge, KIND_LABELS, Lightbox, PageFlags, ShotTile, endpointUrl, isRtspPage, isUsefulShot, pathOf, shotNote } from '../components/WebShots';
+import { HttpBadge, KIND_LABELS, Lightbox, PageFlags, ShotTile, elsewhereText, endpointUrl, isRtspPage, isUsefulShot, liveUrl, pathOf, shotNote } from '../components/WebShots';
 import { Card, DeviceStatusBadge, ErrorBox, Kpi, Loading } from '../components/ui';
 import { useApp } from '../context';
 import type { DeviceDetail, DeviceWebInterfaces, WebPage } from '../types';
@@ -65,6 +65,8 @@ export default function WebPreview() {
   const authRequired = pages.some((p) => p.http_status === 401 || p.http_status === 403);
   const tlsUnverified = pages.some((p) => p.tls_verified === false);
   const extRedirect = pages.some((p) => p.external_redirect);
+  const byName = pages.some((p) => p.captured_by_name);
+  const elsewhere = pages.map(elsewhereText).find(Boolean) ?? null;
 
   return (
     <>
@@ -112,6 +114,17 @@ export default function WebPreview() {
             <div className="alert"><span className="spinner" style={{ verticalAlign: 'middle', marginRight: 8 }} />Capture #{run.id} is still running. New pages appear here as they are captured.</div>
           )}
 
+          {byName && (
+            <div className="alert">
+              Some of these pages were captured through the host name, before captures were pinned to the device IP ({d?.current_ip}).
+              The name may resolve to another server, so they can show that server&apos;s content. A re-capture by IP is queued automatically
+              {isAdmin && d ? <> - or <button className="btn sm" onClick={() => setRecapture(true)}>capture again</button> now</> : null}.
+            </div>
+          )}
+          {elsewhere && (
+            <div className="alert muted small">Name resolves elsewhere: {elsewhere}, not to this device. Only {d?.current_ip} was captured; that address is never scanned from here.</div>
+          )}
+
           <div className="grid kpis">
             <Kpi label="Web endpoints" value={endpoints.length} sub={endpoints.map((e) => e.port).join(', ')} />
             <Kpi label="Live pages" value={realPages} sub={errorCount ? `${errorCount} error response${errorCount === 1 ? '' : 's'}` : 'no errors'} color="var(--ok)" />
@@ -122,7 +135,7 @@ export default function WebPreview() {
                 {hasLogin && <span className="badge low">login page</span>}
                 {authRequired && <span className="badge medium">auth required</span>}
                 {tlsUnverified && <span className="badge outline">TLS unverified</span>}
-                {extRedirect && <span className="badge medium">external redirect</span>}
+                {extRedirect && <span className="badge medium" title="A page sends the browser to another server; that page was not captured">leaves device</span>}
                 {!hasLogin && !authRequired && !tlsUnverified && !extRedirect && <span className="muted small">nothing notable</span>}
               </div>
             </div>
@@ -132,7 +145,7 @@ export default function WebPreview() {
             const rtspPage = ep.pages.find(isRtspPage) ?? ep.errors.find(isRtspPage);
             const isRtsp = !!rtspPage;
             const livePage = ep.pages[0];
-            const openLive = livePage ? (livePage.final_url || livePage.url) : ep.base;
+            const openLive = livePage ? liveUrl(livePage) : ep.base;
             return (
               <Card
                 key={ep.key}

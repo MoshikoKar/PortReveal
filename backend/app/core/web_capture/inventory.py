@@ -11,6 +11,7 @@ from ...netutils import ip_sort_key
 from ...scanner.identify_truenas import looks_like_truenas
 from ...scanner.known_ports import AI_LLM_WEB_PORTS, TRUENAS_APPS_TCP_PORTS
 from .rdp import is_rdp_service
+from .target import device_names
 from .vnc import is_vnc_service
 
 # Service names nmap commonly uses for HTTP(S)
@@ -116,17 +117,10 @@ class WebEndpoint:
     scheme: str
 
     @property
-    def host_candidates(self) -> list[str]:
-        """Prefer inventory hostname/DNS, then IP. No extra DNS lookup."""
-        out: list[str] = []
-        for h in (self.dns_name, self.hostname):
-            if h and h.strip() and h.strip() not in out:
-                # skip generic / IP-like hostnames that are just the IP
-                name = h.strip().rstrip(".")
-                if name and name != self.ip and name not in out:
-                    out.append(name)
-        out.append(self.ip)
-        return out
+    def names(self) -> tuple[str, ...]:
+        """Inventory DNS name / hostname as labels. Capture always connects to ``ip``; a name is
+        only ever sent as Host header / TLS SNI (see target.DevicePin)."""
+        return device_names(self.ip, self.dns_name, self.hostname)
 
 
 def find_web_endpoints(db: Session, ips: set[str], *, max_endpoints: int,

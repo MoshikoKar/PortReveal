@@ -15,7 +15,6 @@ from app.core.web_capture.classify import (
     default_page_reason,
     error_page_reason,
     is_same_target,
-    redirect_is_external,
     unusable_page_reason,
 )
 from app.core.web_capture.inventory import (
@@ -54,7 +53,7 @@ def _seed_web_host(db, ip: str, *, net_name: str, svc="https", p=443):
 
 def test_external_redirect_not_same_target():
     allowed = {"10.0.0.1"}
-    assert redirect_is_external(
+    assert not is_same_target(
         "https://10.0.0.1/",
         "https://login.microsoftonline.com/x",
         allowed,

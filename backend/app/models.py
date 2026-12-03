@@ -1339,6 +1339,12 @@ class WebPage(Base):
     # WWW-Authenticate scheme (Basic, Digest, NTLM, Negotiate, Bearer) when the page or the API
     # calls it makes answer 401: a login-protected application, not an error page.
     auth_scheme: Mapped[str | None] = mapped_column(String(20))
+    # {name: [addresses]} for device names whose DNS answer is not this device (informational;
+    # those addresses are never captured). None when every name points here or none resolves.
+    name_elsewhere: Mapped[dict | None] = mapped_column(JSON)
+    # Captured before captures were pinned to the device IP: the connection went to whatever the
+    # host name resolved to, so the page may belong to another server. Kept, flagged, re-captured.
+    captured_by_name: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     phash: Mapped[str | None] = mapped_column(String(32))  # perceptual hash of screenshot
     ocr_text: Mapped[str | None] = mapped_column(Text)  # optional OCR of screenshot
     captured_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)

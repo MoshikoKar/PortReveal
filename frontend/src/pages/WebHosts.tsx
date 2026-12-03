@@ -66,7 +66,7 @@ function PreviewCard({ c, onOpen, recapture, onRecapture }: {
           </span>
         </div>
         <div className="mono small muted shot-title" title={endpointUrl(p)}>
-          {c.hostname && p.host_used !== c.ip ? `${c.ip} · ` : ''}{endpointUrl(p)}
+          {endpointUrl(p)}
         </div>
         {title ? <div className="small shot-title" title={title}>{title}</div>
           : p.server_header && <div className="small muted shot-title" title={`Server header: ${p.server_header}`}>{p.server_header}</div>}

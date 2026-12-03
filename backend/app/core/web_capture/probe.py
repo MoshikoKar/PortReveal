@@ -14,16 +14,19 @@ from .classify import (
     candidate_paths_for_endpoint,
     extract_title,
     looks_like_login_html,
-    redirect_is_external,
     unusable_page_reason,
 )
 from .identify_ai import identify_local_ai
+from .target import DevicePin, build_url
 
 # Fingerprint paths tried on every web endpoint. Identity still comes only from
 # response content (see identify_ai) - never from the port number alone.
 _AI_API_PATHS = ("/api/tags", "/api/version", "/v1/models")
 
 log = logging.getLogger(__name__)
+
+# A redirect (or link) that points at another server than the device being captured.
+OFF_DEVICE_ERROR = "redirect outside target"
 
 
 @dataclass
@@ -43,6 +46,7 @@ class ProbeResult:
     error: str | None = None
     kind: str = WEB_PAGE_OTHER
     auth_scheme: str | None = None  # HTTP authentication challenge on 401/407
+    vhost: str | None = None  # host name sent as Host/SNI on the last hop (the connection is the IP)
 
 
 @dataclass
@@ -52,14 +56,6 @@ class EndpointProbe:
     port: int
     pages: list[ProbeResult] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-
-
-def _build_url(scheme: str, host: str, port: int, path: str = "/") -> str:
-    default = 443 if scheme == "https" else 80
-    netloc = host if port == default else f"{host}:{port}"
-    if not path.startswith("/"):
-        path = "/" + path
-    return f"{scheme}://{netloc}{path}"
 
 
 def _read_limited(resp: httpx.Response, max_bytes: int) -> tuple[bytes, bool]:
@@ -81,21 +77,31 @@ def probe_url(
     client: httpx.Client,
     url: str,
     *,
-    allowed_hosts: set[str],
-    allowed_ips: set[str],
+    pin: DevicePin,
     max_bytes: int,
     verify_tls: bool,
-    follow: Callable[[str], bool] | None = None,
 ) -> ProbeResult:
-    """GET a URL following same-target redirects (and internal ones ``follow`` allows). Never POSTs."""
-    result = ProbeResult(url=url, tls_verified=True if (url.startswith("https") and verify_tls) else (
+    """GET a URL of the pinned device, following redirects only while they stay on it. Never POSTs.
+
+    Every hop connects to the device IP; a host name in the URL is only sent as Host header and TLS
+    SNI. Stored URLs use the IP. A redirect to any other server (another IP, or a name that does not
+    resolve to this device only) is recorded as ``redirect_target`` and never requested.
+    """
+    result = ProbeResult(url=pin.connect(url)[0], tls_verified=True if (url.startswith("https") and verify_tls) else (
         False if url.startswith("https") else None
     ))
+    if not pin.owns(url):
+        result.error = OFF_DEVICE_ERROR
+        return result
     current = url
     try:
         for _ in range(5):
-            # Manual redirect control so we can stop at external SSO
-            with client.stream("GET", current, follow_redirects=False) as resp:
+            send_url, vhost = pin.connect(current)
+            result.vhost = vhost
+            headers = {"Host": pin.host_header(current)} if vhost else None
+            ext = {"sni_hostname": vhost} if vhost and send_url.startswith("https") else None
+            # Manual redirect control so we can stop where the redirect leaves the device
+            with client.stream("GET", send_url, headers=headers, extensions=ext, follow_redirects=False) as resp:
                 result.http_status = resp.status_code
                 result.content_type = resp.headers.get("content-type")
                 result.server_header = resp.headers.get("server")
@@ -106,15 +112,12 @@ def probe_url(
                         result.error = "redirect without location"
                         result.final_url = current
                         return result
-                    from urllib.parse import urljoin
                     next_url = urljoin(current, loc)
                     result.redirect_target = next_url
-                    if redirect_is_external(current, next_url, allowed_hosts, allowed_ips) and not (
-                        follow and follow(next_url)
-                    ):
+                    if not pin.owns(next_url):
                         result.external_redirect = True
-                        result.final_url = current
-                        result.error = "redirect outside target"
+                        result.final_url = send_url
+                        result.error = OFF_DEVICE_ERROR
                         # drain
                         try:
                             resp.read()
@@ -124,7 +127,7 @@ def probe_url(
                     current = next_url
                     continue
                 data, truncated = _read_limited(resp, max_bytes)
-            result.final_url = current
+            result.final_url = send_url
             ctype = (result.content_type or "").lower()
             text = data.decode("utf-8", errors="replace") if data else ""
             if not data.strip() and 200 <= result.http_status < 300:
@@ -143,7 +146,7 @@ def probe_url(
                 result.error = "response too large"
             return result
         result.error = "too many redirects"
-        result.final_url = current
+        result.final_url = pin.connect(current)[0]
         return result
     except httpx.TimeoutException:
         result.error = "timeout"
@@ -197,11 +200,10 @@ def classify_probe(pr: ProbeResult, suggested: str) -> str:
 
 def probe_endpoint(
     scheme: str,
-    host: str,
+    pin: DevicePin,
     port: int,
     *,
-    allowed_hosts: set[str],
-    allowed_ips: set[str],
+    vhost: str | None = None,
     timeout: float,
     max_bytes: int,
     max_candidates: int,
@@ -210,19 +212,22 @@ def probe_endpoint(
     app_paths: tuple[str, ...] | None = None,
     verify_tls: bool = False,
     cancel_check: Callable[[], bool] | None = None,
-    follow: Callable[[str], bool] | None = None,
 ) -> EndpointProbe:
-    """Probe homepage + limited auth candidates for one endpoint. GET only."""
-    ep = EndpointProbe(scheme=scheme, host_used=host, port=port)
+    """Probe homepage + limited auth candidates for one endpoint of the pinned device. GET only.
+
+    Connects to ``pin.ip``. ``vhost`` (one of the device's own names) is only sent as Host/SNI,
+    for devices that serve their application on a virtual host.
+    """
+    ep = EndpointProbe(scheme=scheme, host_used=vhost or pin.ip, port=port)
+    allowed_hosts, allowed_ips = set(pin.names), {pin.ip}
     # Always record tls as unverified when we disable verification for internal capture
     tls_flag = False if scheme == "https" else None
 
-    base = _build_url(scheme, host, port, "/")
+    base = build_url(scheme, vhost or pin.ip, port, "/")
     limits = httpx.Limits(max_connections=4, max_keepalive_connections=2)
     with httpx.Client(timeout=timeout, verify=verify_tls, follow_redirects=False,
                       limits=limits, headers={"User-Agent": "PortReveal-WebCapture/1.0"}) as client:
-        home = probe_url(client, base, allowed_hosts=allowed_hosts, allowed_ips=allowed_ips,
-                         max_bytes=max_bytes, verify_tls=verify_tls, follow=follow)
+        home = probe_url(client, base, pin=pin, max_bytes=max_bytes, verify_tls=verify_tls)
         home.tls_verified = tls_flag
         home.kind = classify_probe(home, WEB_PAGE_HOME)
         if cancel_check and cancel_check():
@@ -264,8 +269,7 @@ def probe_endpoint(
             if len(results) >= max_pages + 5:  # gather then trim
                 break
             # Skip if clearly same as home URL we already have
-            pr = probe_url(client, url, allowed_hosts=allowed_hosts, allowed_ips=allowed_ips,
-                           max_bytes=max_bytes, verify_tls=verify_tls, follow=follow)
+            pr = probe_url(client, url, pin=pin, max_bytes=max_bytes, verify_tls=verify_tls)
             pr.tls_verified = tls_flag
             pr.kind = classify_probe(pr, suggested)
             if pr.error and pr.http_status is None and not pr.external_redirect:

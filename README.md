@@ -132,9 +132,12 @@ Galleries are split - **Web** (HTTP/RTSP) and **Remote** (RDP/VNC). Not an nmap
 stage. Large jobs that hit endpoint or time limits queue a **continuation** for the
 remaining hosts (numeric IP order) instead of dropping the same tail every run;
 auto-queue after standard/full scans merges into a waiting job or splits by
-`max_addresses`. HTTP(S) capture follows redirects to other **internal** hosts
-(inventory / configured networks) so SSO login pages are reached. On **Web**,
-services without a screenshot are listed separately (collapsed by default).
+`max_addresses`. HTTP(S)/RTSP capture always connects to the **device IP**;
+inventory host names are Host header / TLS SNI only (tried when the bare IP
+shows no usable page). Redirects are followed only while they stay on that
+device. Pages captured through a host name before this pin are kept, flagged,
+and re-queued by IP. On **Web**, services without a screenshot are listed
+separately (collapsed by default).
 Auto-queue is under **Settings → Web capture**. Manual jobs from Device details,
 Devices multi-select, or **Scans → Web captures**. On **Remote**, admins can
 **Recapture remotes** (RDP/VNC inventory only) and filter **With screenshot** vs

@@ -42,6 +42,7 @@ class WebCaptureManager:
         if self.running:
             return
         self.recover_interrupted()
+        self.queue_name_recapture()
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="web-capture-worker", daemon=True)
         self._thread.start()
@@ -83,6 +84,17 @@ class WebCaptureManager:
                 job.error = "Interrupted by an application restart"
                 job.notes = (job.notes or "") + ("\n" if job.notes else "") + "Capture was interrupted."
                 log.warning("web capture %s marked failed: interrupted by restart", job.id)
+
+    @staticmethod
+    def queue_name_recapture() -> None:
+        """Pages captured through a host name (older versions) are re-captured by IP once."""
+        from .auto import queue_name_recapture
+
+        try:
+            with session_scope() as db:
+                queue_name_recapture(db)
+        except Exception:  # never block the worker from starting
+            log.exception("could not queue re-capture of pages captured by host name")
 
     def _scan_busy(self) -> bool:
         with session_scope() as db:

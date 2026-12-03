@@ -7,11 +7,9 @@ from app.core.identity import normalize_hostname
 from app.core.web_capture import CaptureContext, run_web_capture
 from app.core.web_capture.auto import maybe_enqueue_auto_web_capture
 from app.core.web_capture.classify import looks_like_login_url
-from app.core.web_capture.internal import InternalHosts
 from app.core.web_capture.inventory import find_web_endpoints
 from app.core.web_capture.screenshot import _load_error
 from app.models import WEB_CAPTURE_QUEUED, Scan, WebCapture
-from app.netutils import AddressSet
 from app.settings_store import WebCaptureSettings, put_section
 from tests.helpers import ScriptedScanner, host, make_network, port, scan
 
@@ -85,16 +83,6 @@ def test_auto_capture_merges_into_waiting_job(db):
     assert maybe_enqueue_auto_web_capture(db, s) == waiting.id
     assert waiting.targets == ",".join(IPS)
     assert len(db.scalars(select(WebCapture)).all()) == 1
-
-
-def test_internal_redirect_scope():
-    internal = InternalHosts(AddressSet.from_specs("10.0.0.0/16"), {"172.16.5.5"}, AddressSet.from_specs("10.0.9.9"))
-    assert internal.allows("https://10.0.12.70:8400/oauth/authorize?client_id=x")
-    assert internal.allows("http://172.16.5.5/")  # inventory device outside configured networks
-    assert not internal.allows("https://10.0.9.9/")  # excluded address: never visited
-    assert not internal.allows("https://192.0.2.10/")  # not ours
-    assert not internal.allows("ftp://10.0.0.5/")
-    assert not internal.allows("https://no-such-host.invalid/")
 
 
 def test_sso_login_urls():

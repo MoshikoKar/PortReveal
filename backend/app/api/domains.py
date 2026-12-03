@@ -9,7 +9,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..auth.deps import client_ip, current_user, require_admin
@@ -245,12 +245,14 @@ def subdomain_aggregates(db: Session, rows) -> tuple[dict[int, dict], dict[int, 
             worst[dev_id] = _worse(worst.get(dev_id), sev)
         web = set(db.scalars(select(WebPage.device_id).where(WebPage.device_id.in_(dev_ids)).distinct()))
     names = sorted({r.name for r in rows})
-    host_web: dict[str, str | None] = {}
+    # Pages captured under a name count for a subdomain only when taken at one of its addresses:
+    # a device's host name may resolve (or have resolved) to a different server.
+    host_web: dict[tuple[str, str], str | None] = {}
     if names:
-        for host, uuid in db.execute(
-                select(WebPage.host_used, Device.uuid).join(Device, Device.id == WebPage.device_id, isouter=True)
+        for host, ip, uuid in db.execute(
+                select(WebPage.host_used, WebPage.ip, Device.uuid).join(Device, Device.id == WebPage.device_id, isouter=True)
                 .where(WebPage.host_used.in_(names)).distinct()).all():
-            host_web[host] = host_web.get(host) or uuid
+            host_web[(host, ip)] = host_web.get((host, ip)) or uuid
     out: dict[int, dict] = {}
     for r in rows:
         devs = linked[r.id]
@@ -259,6 +261,7 @@ def subdomain_aggregates(db: Session, rows) -> tuple[dict[int, dict], dict[int, 
         for dev in devs:
             sev = _worse(sev, worst.get(dev.id))
         web_dev = next((dev.uuid for dev in devs if dev.id in web), None)
+        named = [key for key in host_web if key[0] == r.name and key[1] in (r.ips or [])]
         out[r.id] = {
             "linked_devices": len(devs),
             "exposure_score": max((dev.exposure_score or 0 for dev in devs), default=None),
@@ -267,9 +270,9 @@ def subdomain_aggregates(db: Session, rows) -> tuple[dict[int, dict], dict[int, 
             "open_ports_count": sum(ports.get(dev.id, 0) for dev in devs) if devs else None,
             "vulns_count": sum(vulns.get(dev.id, 0) for dev in devs) if devs else None,
             "worst_severity": sev,
-            "has_web_preview": web_dev is not None or r.name in host_web,
+            "has_web_preview": web_dev is not None or bool(named),
             # Whose web preview page to open (/devices/{uuid}/web); None: only a host-name page without a device.
-            "web_device_uuid": web_dev or host_web.get(r.name),
+            "web_device_uuid": web_dev or next((host_web[k] for k in named if host_web[k]), None),
         }
     return out, linked
 
@@ -656,7 +659,8 @@ def get_subdomain(domain_id: int, subdomain_id: int, db: Session = Depends(get_d
                                        .order_by(ServiceBanner.seen_at.desc())).all():
             banners.setdefault(port_id, raw[:500])
     page_rows = db.scalars(select(WebPage).options(selectinload(WebPage.device))
-                           .where(or_(WebPage.host_used == s.name, WebPage.device_id.in_(dev_ids)))
+                           .where(or_(and_(WebPage.host_used == s.name, WebPage.ip.in_(s.ips or [])),
+                                      WebPage.device_id.in_(dev_ids)))
                            .order_by(WebPage.captured_at.desc(), WebPage.id.desc()).limit(200)).all()
     pages: dict[tuple, WebPage] = {}
     for p in page_rows:  # newest capture of each endpoint only
